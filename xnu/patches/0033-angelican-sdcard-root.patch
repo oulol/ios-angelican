@@ -12,10 +12,10 @@ index 6834313..5d98115 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/angelican_sdcard.c b/bsd/dev/angelican_sdcard.c
 new file mode 100644
-index 0000000..944b3b2
+index 0000000..858328e
 --- /dev/null
 +++ b/bsd/dev/angelican_sdcard.c
-@@ -0,0 +1,1583 @@
+@@ -0,0 +1,1578 @@
 +/*
 + * MT6765 MSDC1 removable SD driver and standalone MSDC command engine.
 + *
@@ -24,10 +24,9 @@ index 0000000..944b3b2
 + *   drivers/mmc/host/mediatek/ComboA/msdc_reg.h
 + *   drivers/mmc/host/mediatek/ComboA/mt6765/msdc_cust.c
 + *
-+ * This is a polling-only, PIO-only shim driver. It intentionally starts in
-+ * 1-bit legacy mode (400 kHz for identification, then 25 MHz) and issues
-+ * single-sector CMD17/CMD24 transactions. It does not use DMA or interrupts.
-+ * XNU supplies timing; the relax hook below yields but does not service a WDT.
++ * XNU BSD block/character disk driver for the Redmi 9C NFC removable SD slot.
++ * It uses polling PIO (no DMA or interrupts), starts in 1-bit legacy mode,
++ * and exposes the GPT partition selected by the "sdroot" boot argument.
 + *
 + * The SD slot is powered through MT6357 VMCH/VMC using PWRAP WACS2.
 + * XNU requires ADT node /angelican-sdcard with reg = <0x11240000 0x1000>.
@@ -56,7 +55,7 @@ index 0000000..944b3b2
 +#include <pexpert/device_tree.h>
 +#include <libkern/libkern.h>
 +
-+/* Private MMC definitions: deliberately independent of the shim's emm.h. */
++
 +#define MMC_SECTOR_SIZE          512u
 +#define MMC_CARD_SD              2u
 +#define MMC_OK                   0
@@ -94,9 +93,9 @@ index 0000000..944b3b2
 +/* MT6765 / MT6357 addresses                                                  */
 +/* ------------------------------------------------------------------------- */
 +
-+#define MSDC0_BASE             0x11230000UL
 +#define MSDC1_BASE             0x11240000UL
 +#define INFRA_AO_BASE          0x10001000UL
++#define PINCTRL_BASE           0x10002000UL
 +#define GPIO_BASE              0x10005000UL
 +
 +/* MSDC register offsets (MediaTek ComboA driver). */
@@ -241,7 +240,6 @@ index 0000000..944b3b2
 +    bool initialized;
 +    bool card_ready;
 +    bool high_capacity;
-+    bool is_sd;
 +    struct mmc_info info;
 +};
 +
@@ -249,7 +247,6 @@ index 0000000..944b3b2
 +    .base = MSDC1_BASE,
 +    .hclk = 200000000u, /* vendor dtsi: MSDC1 source is 200 MHz */
 +    .id = 1,
-+    .is_sd = true,
 +};
 +
 +/* ------------------------------------------------------------------------- */
@@ -267,9 +264,9 @@ index 0000000..944b3b2
 +};
 +
 +static struct angelican_mmio_region angelican_mmio[] = {
-+    { MSDC0_BASE,    0, ANGELICAN_MMIO_SIZE },
 +    { MSDC1_BASE,    0, ANGELICAN_MMIO_SIZE },
 +    { INFRA_AO_BASE, 0, ANGELICAN_MMIO_SIZE },
++    { PINCTRL_BASE,  0, ANGELICAN_MMIO_SIZE },
 +    { GPIO_BASE,     0, ANGELICAN_MMIO_SIZE },
 +    { PWRAP_BASE,    0, ANGELICAN_MMIO_SIZE },
 +};
@@ -278,7 +275,7 @@ index 0000000..944b3b2
 +static volatile uint8_t *
 +angelican_mmio_ptr(uintptr_t address)
 +{
-+    for (unsigned int i = 0; i < nitems(angelican_mmio); i++) {
++    for (unsigned int i = 0; i < (sizeof(angelican_mmio) / sizeof(angelican_mmio[0])); i++) {
 +        struct angelican_mmio_region *r = &angelican_mmio[i];
 +        if (address >= r->pa && address - r->pa < r->size)
 +            return (volatile uint8_t *)(r->va + (address - r->pa));
@@ -293,7 +290,7 @@ index 0000000..944b3b2
 +    if (angelican_mmio_mapped)
 +        return 0;
 +
-+    for (unsigned int i = 0; i < nitems(angelican_mmio); i++) {
++    for (unsigned int i = 0; i < (sizeof(angelican_mmio) / sizeof(angelican_mmio[0])); i++) {
 +        angelican_mmio[i].va = ml_io_map(angelican_mmio[i].pa,
 +            angelican_mmio[i].size);
 +        if (angelican_mmio[i].va == 0) {
@@ -519,30 +516,6 @@ index 0000000..944b3b2
 +    return (mmio_read32(reg) & bit) ? 1 : 0;
 +}
 +
-+static void emmc_configure_pins(void)
-+{
-+    uintptr_t mode0 = GPIO_BASE + 0x3f0u; /* GPIO122..127 */
-+    uintptr_t mode1 = GPIO_BASE + 0x400u; /* GPIO128..133 */
-+    uintptr_t trap = GPIO_BASE + 0x6f0u;
-+    uint32_t function = (mmio_read32(trap) & (3u << 13)) ? 1u : 2u;
-+    uint32_t fields = 0x777777u << 8;
-+    uint32_t value = function ? 0x111111u : 0x222222u;
-+    uint32_t reg;
-+
-+    reg = mmio_read32(mode0);
-+    mmio_write32(mode0, (reg & ~fields) | (value << 8));
-+    reg = mmio_read32(mode1);
-+    mmio_write32(mode1, (reg & ~0x777777u) | value);
-+
-+    /* Vendor dtsi default drive-strength is 3 for CMD/DAT/CLK/RST/DS. */
-+    reg = mmio_read32(0x10002000u);
-+    reg &= ~((7u << 6) | (7u << 9) | (7u << 12) |
-+             (7u << 15) | (7u << 18));
-+    reg |= (3u << 6) | (3u << 9) | (3u << 12) |
-+           (3u << 15) | (3u << 18);
-+    mmio_write32(0x10002000u, reg);
-+}
-+
 +static void sdcard_configure_pins(void)
 +{
 +    uint32_t value;
@@ -656,10 +629,7 @@ index 0000000..944b3b2
 +    int error;
 +
 +    msdc_enable_clocks(host);
-+    if (host->id == 0)
-+        emmc_configure_pins();
-+    else
-+        sdcard_configure_pins();
++    sdcard_configure_pins();
 +
 +    /* Configure to SD/MMC mode, reset, and select FIFO PIO. */
 +    cfg = msdc_read(host, MSDC_CFG);
@@ -987,7 +957,7 @@ index 0000000..944b3b2
 +    return MMC_ERR_TIMEOUT;
 +}
 +
-+/* Copy without libc: the shim is linked freestanding with -fno-builtin. */
++/* Copy MMC identity/capacity data into the BSD driver's local structure. */
 +static void mmc_copy_info(struct mmc_info *dst, const struct mmc_info *src)
 +{
 +    uint32_t i;
@@ -1248,6 +1218,19 @@ index 0000000..944b3b2
 +        msdc_cpu_relax();
 +    }
 +    return MMC_OK;
++}
++
++/* XNU disk layer wrappers; all transfers remain polling PIO. */
++static int
++angelican_sd_read_blocks(uint64_t lba, uint32_t count, void *buffer)
++{
++    return msdc_read_blocks(&angelican_sd_host, lba, count, buffer);
++}
++
++static int
++angelican_sd_write_blocks(uint64_t lba, uint32_t count, const void *buffer)
++{
++    return msdc_write_blocks(&angelican_sd_host, lba, count, buffer);
 +}
 +
 +
@@ -1528,22 +1511,30 @@ index 0000000..944b3b2
 +
 +    /* Match SWEET UFS behavior: no ADT description means no device. */
 +    error = angelican_sd_check_adt();
-+    if (error) return ENXIO;
-+
-+    error = angelican_map_mmio();
-+    if (error) return ENXIO;
-+
-+    /* GPIO1 senses tray presence, not the card itself. */
-+    if (!angelican_sd_tray_present()) {
-+        printf("ANGELICAN SD: SIM/SD tray not inserted\n");
++    if (error)
 +        return ENXIO;
-+    }
 +
 +    lck_mtx_lock(&angelican_sd_lock);
 +    if (angelican_sd_disk.ready) {
 +        lck_mtx_unlock(&angelican_sd_lock);
 +        return 0;
 +    }
++
++    /* Serialize MMIO mapping and card identification with all other callers. */
++    error = angelican_map_mmio();
++    if (error != 0) {
++        lck_mtx_unlock(&angelican_sd_lock);
++        return ENXIO;
++    }
++
++    /* GPIO1 senses tray presence, not the card itself; card presence is
++     * established by the subsequent SD identification command sequence. */
++    if (!angelican_sd_tray_present()) {
++        lck_mtx_unlock(&angelican_sd_lock);
++        printf("ANGELICAN SD: SIM/SD tray not inserted\n");
++        return ENXIO;
++    }
++
 +    error = angelican_sd_card_init();
 +    if (error != MMC_OK) {
 +        error = (error == MMC_ERR_TIMEOUT || error == MMC_ERR_NO_DEVICE) ?
@@ -1589,25 +1580,32 @@ index 0000000..944b3b2
 +int angelican_sdcard_rootdev(dev_t *dev)
 +{
 +    int error;
-+    if (dev == NULL) return EINVAL;
-+    if (!angelican_sd_disk.ready) {
-+        error = angelican_sd_init();
-+        if (error) return error;
-+    }
++
++    if (dev == NULL)
++        return EINVAL;
++
++    /* angelican_sd_init() serializes lazy initialization with its mutex. */
++    error = angelican_sd_init();
++    if (error != 0)
++        return error;
++
 +    *dev = angelican_sd_disk.bdev;
 +    return 0;
 +}
 +
 +#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index f9a9829..a39498e 100644
+index efc8645..4eba83e 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -781,6 +781,17 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -781,6 +781,20 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
  		*oflags = 0;
  		goto iofrootx;
 +	} else if (strcmp(rdBootVar, "sdroot0") == 0) {
++//
++//	Or we can use an external SDCard
++//
 +		extern int angelican_sdcard_rootdev(dev_t *dev);
 +		OSSafeReleaseNULL(matching);
 +		int sd_error = angelican_sdcard_rootdev(root);

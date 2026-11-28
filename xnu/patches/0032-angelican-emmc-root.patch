@@ -12,28 +12,29 @@ index 4427401..6834313 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/angelican_emmc.c b/bsd/dev/angelican_emmc.c
 new file mode 100644
-index 0000000..98c3d92
+index 0000000..b83efa9
 --- /dev/null
 +++ b/bsd/dev/angelican_emmc.c
-@@ -0,0 +1,1813 @@
+@@ -0,0 +1,1512 @@
 +/*
-+ * MT6765 MSDC0/eMMC driver and shared MSDC command engine.
++ * MT6765 MSDC0/eMMC XNU block and character driver.
 + *
 + * Hardware reference: Redmi 9C/MT6765 vendor kernel
 + *   drivers/mmc/host/mediatek/ComboA/sd.c
 + *   drivers/mmc/host/mediatek/ComboA/msdc_reg.h
 + *   drivers/mmc/host/mediatek/ComboA/mt6765/msdc_cust.c
 + *
-+ * This is a polling-only, PIO-only shim driver. It intentionally starts in
-+ * 1-bit legacy mode (400 kHz for identification, then 25 MHz) and issues
-+ * single-sector CMD17/CMD24 transactions. It does not use DMA or interrupts.
-+ * XNU supplies timing; the relax hook below yields but does not service a WDT.
++ * XNU BSD block/character disk driver for the Redmi 9C NFC internal eMMC.
++ * It uses polling PIO (no DMA or interrupts), starts in 1-bit legacy mode,
++ * and exposes the GPT partition selected by the "emmcroot" boot argument.
 + *
 + * eMMC VEMC is left alone: the MT6357 device-tree description marks it
-+ * regulator-always-on.
++ * regulator-always-on. The removable SD socket is handled by the separate
++ * angelican_sdcard.c translation unit.
 + */
 +
 +#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
++
 +#include <stdbool.h>
 +#include <stddef.h>
 +#include <stdint.h>
@@ -52,6 +53,39 @@ index 0000000..98c3d92
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
 +#include <libkern/libkern.h>
++#include <pexpert/device_tree.h>
++
++
++#define MMC_SECTOR_SIZE          512u
++#define MMC_CARD_NONE            0u
++#define MMC_CARD_EMMC            1u
++#define MMC_CARD_SD              2u
++#define MMC_OK                    0
++#define MMC_ERR_INVALID          -1
++#define MMC_ERR_NO_DEVICE        -2
++#define MMC_ERR_TIMEOUT          -3
++#define MMC_ERR_CRC              -4
++#define MMC_ERR_IO               -5
++#define MMC_ERR_NOT_READY        -6
++#define MMC_ERR_RANGE            -7
++#define MMC_ERR_POWER            -8
++#define MMC_ERR_UNSUPPORTED      -9
++#define MMC_ERR_WRITE_PROTECT   -10
++
++struct mmc_info {
++    uint64_t sectors;
++    uint64_t capacity_bytes;
++    uint32_t sector_size;
++    uint32_t ocr;
++    uint32_t ext_csd_sector_count;
++    uint32_t cid[4];
++    uint32_t csd[4];
++    uint16_t rca;
++    uint8_t card_type;
++    uint8_t high_capacity;
++    uint8_t bus_width;
++    uint8_t ready;
++};
 +
 +/* ml_io_map is declared in osfmk/arm/machine_routines.h in some XNU trees,
 + * but not exported to every BSD compilation unit. */
@@ -62,8 +96,8 @@ index 0000000..98c3d92
 +/* ------------------------------------------------------------------------- */
 +
 +#define MSDC0_BASE             0x11230000UL
-+#define MSDC1_BASE             0x11240000UL
 +#define INFRA_AO_BASE          0x10001000UL
++#define PINCTRL_BASE           0x10002000UL
 +#define GPIO_BASE              0x10005000UL
 +
 +/* MSDC register offsets (MediaTek ComboA driver). */
@@ -138,26 +172,6 @@ index 0000000..98c3d92
 +#define SDC_CMD_RW_WRITE       (1u << 13)
 +#define SDC_CMD_BLKLEN_SHIFT   16
 +
-+/* PWRAP WACS2 and MT6357 LDO registers (16-bit PMIC register addresses). */
-+#define PWRAP_BASE             0x1000d000UL
-+#define PWRAP_WACS2_CMD        0xc20
-+#define PWRAP_WACS2_RDATA      0xc24
-+#define PWRAP_WACS2_VLDCLR     0xc28
-+#define PWRAP_FSM_MASK         7u
-+#define PWRAP_FSM_SHIFT        16
-+#define PWRAP_FSM_IDLE         0u
-+#define PWRAP_FSM_WFVLDCLR     6u
-+
-+#define MT6357_LDO_VMC_CON0    0x1ab0
-+#define MT6357_LDO_VMCH_CON0   0x1ac4
-+#define MT6357_VMC_ANA_CON0    0x1c3c
-+#define MT6357_VMCH_ANA_CON0   0x1c38
-+#define MT6357_LDO_ENABLE      (1u << 0)
-+#define MT6357_VMC_VSEL_MASK   (0xfu << 8)
-+#define MT6357_VMCH_VSEL_MASK  (0x7u << 8)
-+#define MT6357_VSEL_3000MV_VMC 11u
-+#define MT6357_VSEL_3000MV_VMCH 3u
-+
 +/* eMMC/SD command response and data direction values. */
 +#define MSDC_RSP_NONE          0u
 +#define MSDC_RSP_R1            1u
@@ -181,11 +195,6 @@ index 0000000..98c3d92
 +#define MMC_CMD_READ_SINGLE    17u
 +#define MMC_CMD_WRITE_SINGLE   24u
 +
-+#define SD_CMD_SEND_IF_COND    8u
-+#define SD_CMD_APP             55u
-+#define SD_ACMD_SEND_OP_COND   41u
-+#define SD_ACMD_SET_BUS_WIDTH  6u
-+
 +#define MMC_OCR_BUSY           (1u << 31)
 +#define MMC_OCR_SECTOR_MODE    (1u << 30)
 +#define MMC_OCR_VOLTAGE        0x00ff8000u
@@ -208,7 +217,6 @@ index 0000000..98c3d92
 +    bool initialized;
 +    bool card_ready;
 +    bool high_capacity;
-+    bool is_sd;
 +    struct mmc_info info;
 +};
 +
@@ -216,14 +224,6 @@ index 0000000..98c3d92
 +    .base = MSDC0_BASE,
 +    .hclk = 400000000u, /* vendor dtsi: MSDC0 source is 400 MHz */
 +    .id = 0,
-+    .is_sd = false,
-+};
-+
-+static struct msdc_host g_sd = {
-+    .base = MSDC1_BASE,
-+    .hclk = 200000000u, /* vendor dtsi: MSDC1 source is 200 MHz */
-+    .id = 1,
-+    .is_sd = true,
 +};
 +
 +/* ------------------------------------------------------------------------- */
@@ -242,17 +242,16 @@ index 0000000..98c3d92
 +
 +static struct angelican_mmio_region angelican_mmio[] = {
 +    { MSDC0_BASE,    0, ANGELICAN_MMIO_SIZE },
-+    { MSDC1_BASE,    0, ANGELICAN_MMIO_SIZE },
 +    { INFRA_AO_BASE, 0, ANGELICAN_MMIO_SIZE },
++    { PINCTRL_BASE,  0, ANGELICAN_MMIO_SIZE },
 +    { GPIO_BASE,     0, ANGELICAN_MMIO_SIZE },
-+    { PWRAP_BASE,    0, ANGELICAN_MMIO_SIZE },
 +};
 +static bool angelican_mmio_mapped;
 +
 +static volatile uint8_t *
 +angelican_mmio_ptr(uintptr_t address)
 +{
-+    for (unsigned int i = 0; i < nitems(angelican_mmio); i++) {
++    for (unsigned int i = 0; i < (sizeof(angelican_mmio) / sizeof(angelican_mmio[0])); i++) {
 +        struct angelican_mmio_region *r = &angelican_mmio[i];
 +        if (address >= r->pa && address - r->pa < r->size)
 +            return (volatile uint8_t *)(r->va + (address - r->pa));
@@ -267,7 +266,7 @@ index 0000000..98c3d92
 +    if (angelican_mmio_mapped)
 +        return 0;
 +
-+    for (unsigned int i = 0; i < nitems(angelican_mmio); i++) {
++    for (unsigned int i = 0; i < (sizeof(angelican_mmio) / sizeof(angelican_mmio[0])); i++) {
 +        angelican_mmio[i].va = ml_io_map(angelican_mmio[i].pa,
 +            angelican_mmio[i].size);
 +        if (angelican_mmio[i].va == 0) {
@@ -367,131 +366,9 @@ index 0000000..98c3d92
 +    }
 +}
 +
-+static int mmc_wait_pmic_state(uint32_t wanted, uint32_t timeout_us)
-+{
-+    uint64_t ticks = ticks_from_us(timeout_us);
-+    uint64_t start = mach_absolute_time();
-+    uint32_t fallback = timeout_us * 64u;
-+
-+    for (;;) {
-+        uint32_t value = mmio_read32(PWRAP_BASE + PWRAP_WACS2_RDATA);
-+        uint32_t state = (value >> PWRAP_FSM_SHIFT) & PWRAP_FSM_MASK;
-+        if (state == wanted)
-+            return MMC_OK;
-+        msdc_cpu_relax();
-+        if (ticks != 0) {
-+            if ((mach_absolute_time() - start) >= ticks)
-+                return MMC_ERR_TIMEOUT;
-+        } else if (fallback-- == 0) {
-+            return MMC_ERR_TIMEOUT;
-+        }
-+    }
-+}
-+
-+static int pmic_read(uint16_t address, uint16_t *value)
-+{
-+    uint32_t data;
-+    if (value == NULL)
-+        return MMC_ERR_INVALID;
-+
-+    if (mmc_wait_pmic_state(PWRAP_FSM_IDLE, 100000u) != MMC_OK)
-+        return MMC_ERR_POWER;
-+
-+    mmio_write32(PWRAP_BASE + PWRAP_WACS2_CMD,
-+                 ((uint32_t)(address >> 1) << 16));
-+
-+    if (mmc_wait_pmic_state(PWRAP_FSM_WFVLDCLR, 100000u) != MMC_OK)
-+        return MMC_ERR_POWER;
-+
-+    data = mmio_read32(PWRAP_BASE + PWRAP_WACS2_RDATA);
-+    *value = (uint16_t)(data & 0xffffu);
-+    mmio_write32(PWRAP_BASE + PWRAP_WACS2_VLDCLR, 1u);
-+
-+    if (mmc_wait_pmic_state(PWRAP_FSM_IDLE, 100000u) != MMC_OK)
-+        return MMC_ERR_POWER;
-+    return MMC_OK;
-+}
-+
-+static int pmic_write(uint16_t address, uint16_t value)
-+{
-+    if (mmc_wait_pmic_state(PWRAP_FSM_IDLE, 100000u) != MMC_OK)
-+        return MMC_ERR_POWER;
-+
-+    mmio_write32(PWRAP_BASE + PWRAP_WACS2_CMD,
-+                 (1u << 31) | ((uint32_t)(address >> 1) << 16) | value);
-+
-+    if (mmc_wait_pmic_state(PWRAP_FSM_IDLE, 100000u) != MMC_OK)
-+        return MMC_ERR_POWER;
-+    return MMC_OK;
-+}
-+
-+static int pmic_update_bits(uint16_t address, uint16_t mask, uint16_t value)
-+{
-+    uint16_t old_value;
-+    int error = pmic_read(address, &old_value);
-+    if (error != MMC_OK)
-+        return error;
-+    return pmic_write(address, (uint16_t)((old_value & ~mask) | (value & mask)));
-+}
-+
-+/* Power the removable slot at 3.0 V, as the MT6765 vendor driver does. */
-+static int sdcard_power_on(void)
-+{
-+    int error;
-+
-+    /* VMCH (card VDD): 3.0 V selector 3, then enable bit 0. */
-+    error = pmic_update_bits(MT6357_VMCH_ANA_CON0,
-+                             MT6357_VMCH_VSEL_MASK,
-+                             (uint16_t)(MT6357_VSEL_3000MV_VMCH << 8));
-+    if (error != MMC_OK)
-+        return error;
-+    error = pmic_update_bits(MT6357_LDO_VMCH_CON0,
-+                             MT6357_LDO_ENABLE, MT6357_LDO_ENABLE);
-+    if (error != MMC_OK)
-+        return error;
-+    msdc_delay_us(3000u);
-+
-+    /* VMC (card I/O): 3.0 V selector 11, then enable bit 0. */
-+    error = pmic_update_bits(MT6357_VMC_ANA_CON0,
-+                             MT6357_VMC_VSEL_MASK,
-+                             (uint16_t)(MT6357_VSEL_3000MV_VMC << 8));
-+    if (error != MMC_OK)
-+        return error;
-+    error = pmic_update_bits(MT6357_LDO_VMC_CON0,
-+                             MT6357_LDO_ENABLE, MT6357_LDO_ENABLE);
-+    if (error != MMC_OK)
-+        return error;
-+    msdc_delay_us(3000u);
-+    return MMC_OK;
-+}
-+
 +/* ------------------------------------------------------------------------- */
 +/* MT6765 GPIO/pad setup                                                      */
 +/* ------------------------------------------------------------------------- */
-+
-+static void gpio_set_mode4(uint32_t pin, uint32_t mode)
-+{
-+    uintptr_t reg = GPIO_BASE + 0x300u + (uintptr_t)(pin / 8u) * 0x10u;
-+    uint32_t shift = (pin % 8u) * 4u;
-+    uint32_t mask = 0xfu << shift;
-+    uint32_t value = mmio_read32(reg);
-+    value = (value & ~mask) | ((mode & 0xfu) << shift);
-+    mmio_write32(reg, value);
-+}
-+
-+static void gpio_set_input(uint32_t pin)
-+{
-+    uintptr_t reg = GPIO_BASE + (uintptr_t)(pin / 32u) * 0x10u;
-+    uint32_t bit = 1u << (pin % 32u);
-+    mmio_write32(reg, mmio_read32(reg) & ~bit);
-+}
-+
-+static int gpio_read_input(uint32_t pin)
-+{
-+    uintptr_t reg = GPIO_BASE + 0x200u + (uintptr_t)(pin / 32u) * 0x10u;
-+    uint32_t bit = 1u << (pin % 32u);
-+    return (mmio_read32(reg) & bit) ? 1 : 0;
-+}
 +
 +static void emmc_configure_pins(void)
 +{
@@ -515,49 +392,6 @@ index 0000000..98c3d92
 +    reg |= (3u << 6) | (3u << 9) | (3u << 12) |
 +           (3u << 15) | (3u << 18);
 +    mmio_write32(0x10002000u, reg);
-+}
-+
-+static void sdcard_configure_pins(void)
-+{
-+    uint32_t value;
-+
-+    /* GPIO29..34: MSDC1 CLK/CMD/DAT3/DAT0/DAT2/DAT1, function 1. */
-+    value = mmio_read32(GPIO_BASE + 0x330u);
-+    value = (value & ~0xfff00000u) | 0x11100000u;
-+    mmio_write32(GPIO_BASE + 0x330u, value);
-+    value = mmio_read32(GPIO_BASE + 0x340u);
-+    value = (value & ~0x00000fffu) | 0x00000111u;
-+    mmio_write32(GPIO_BASE + 0x340u, value);
-+
-+    /* Socket CD is GPIO1, mode 0, input; dtsi cd_level is active high. */
-+    gpio_set_mode4(1u, 0u);
-+    gpio_set_input(1u);
-+
-+    /* Vendor dtsi: CLK drive 7, CMD/DAT drive 4. */
-+    value = mmio_read32(0x10002400u);
-+    value &= ~0x1ffu;
-+    value |= (7u << 0) | (4u << 3) | (4u << 6);
-+    mmio_write32(0x10002400u, value);
-+
-+    /* Vendor MT6765 pinctrl default: pull down CLK, pull up CMD/DAT. */
-+    value = mmio_read32(0x10002450u);
-+    mmio_write32(0x10002450u, (value & ~0x3fu) | 0x01u);
-+    value = mmio_read32(0x10002470u);
-+    mmio_write32(0x10002470u, (value & ~0x3fu) | 0x3eu);
-+    value = mmio_read32(0x10002480u);
-+    mmio_write32(0x10002480u, (value & ~0x3fu) | 0x01u);
-+
-+    /* Enable input Schmitt trigger / input enable on the six SD pins. */
-+    value = mmio_read32(0x10002420u);
-+    mmio_write32(0x10002420u, value | 0x3fu);
-+    value = mmio_read32(0x100024b0u);
-+    mmio_write32(0x100024b0u, value | 0x3fu);
-+}
-+
-+static int sdcard_detect_raw(void)
-+{
-+    /* active high per MSDC_CD_HIGH and cd-gpios = <&pio 1 0>. */
-+    return gpio_read_input(1u) == 1;
 +}
 +
 +/* ------------------------------------------------------------------------- */
@@ -630,10 +464,7 @@ index 0000000..98c3d92
 +    int error;
 +
 +    msdc_enable_clocks(host);
-+    if (host->id == 0)
-+        emmc_configure_pins();
-+    else
-+        sdcard_configure_pins();
++    emmc_configure_pins();
 +
 +    /* Configure to SD/MMC mode, reset, and select FIFO PIO. */
 +    cfg = msdc_read(host, MSDC_CFG);
@@ -874,19 +705,6 @@ index 0000000..98c3d92
 +    return (sent == length) ? MMC_OK : MMC_ERR_IO;
 +}
 +
-+static int msdc_send_app_command(struct msdc_host *host, uint32_t rca,
-+                                 uint32_t opcode, uint32_t arg,
-+                                 uint32_t response_type, uint32_t response[4])
-+{
-+    int error;
-+    error = msdc_command(host, SD_CMD_APP, rca << 16,
-+                         MSDC_RSP_R1, MSDC_DATA_NONE, 0, NULL);
-+    if (error != MMC_OK)
-+        return error;
-+    return msdc_command(host, opcode, arg, response_type,
-+                        MSDC_DATA_NONE, 0, response);
-+}
-+
 +/* ------------------------------------------------------------------------- */
 +/* MMC/SD response parsing                                                     */
 +/* ------------------------------------------------------------------------- */
@@ -904,7 +722,7 @@ index 0000000..98c3d92
 +    return value;
 +}
 +
-+static uint64_t sd_capacity_sectors(const uint32_t csd[4])
++static uint64_t mmc_capacity_sectors(const uint32_t csd[4])
 +{
 +    uint32_t structure = csd_bits(csd, 127u, 126u);
 +    if (structure == 1u) {
@@ -961,7 +779,7 @@ index 0000000..98c3d92
 +    return MMC_ERR_TIMEOUT;
 +}
 +
-+/* Copy without libc: the shim is linked freestanding with -fno-builtin. */
++/* Copy the public card-info fields without depending on structure padding. */
 +static void mmc_copy_info(struct mmc_info *dst, const struct mmc_info *src)
 +{
 +    uint32_t i;
@@ -1070,7 +888,7 @@ index 0000000..98c3d92
 +        g_emmc.info.high_capacity = 1u;
 +    } else {
 +        /* Legacy byte-addressed eMMC fallback: parse CSD and set 512B blocks. */
-+        g_emmc.info.sectors = sd_capacity_sectors(g_emmc.info.csd);
++        g_emmc.info.sectors = mmc_capacity_sectors(g_emmc.info.csd);
 +        if (!g_emmc.high_capacity) {
 +            error = msdc_command(&g_emmc, MMC_CMD_SET_BLOCKLEN,
 +                                 MMC_SECTOR_SIZE, MSDC_RSP_R1,
@@ -1114,138 +932,6 @@ index 0000000..98c3d92
 +    if (!g_emmc.card_ready)
 +        return MMC_ERR_NOT_READY;
 +    mmc_copy_info(info, &g_emmc.info);
-+    return MMC_OK;
-+}
-+
-+/* ------------------------------------------------------------------------- */
-+/* SD socket identification                                                   */
-+/* ------------------------------------------------------------------------- */
-+
-+int msdc_sd_is_inserted_internal(void)
-+{
-+    int a, b, c;
-+    gpio_set_mode4(1u, 0u);
-+    gpio_set_input(1u);
-+    a = sdcard_detect_raw();
-+    msdc_delay_us(2000u);
-+    b = sdcard_detect_raw();
-+    msdc_delay_us(2000u);
-+    c = sdcard_detect_raw();
-+    return (a == 1 && b == 1 && c == 1) ? 1 : 0;
-+}
-+
-+int msdc_sd_init_internal(void)
-+{
-+    uint32_t response[4];
-+    uint32_t ocr = MMC_OCR_VOLTAGE;
-+    uint32_t tries;
-+    uint32_t cmd8_ok = 0;
-+    uint32_t rca;
-+    int error;
-+
-+    if (g_sd.card_ready)
-+        return MMC_OK;
-+    if (!msdc_sd_is_inserted_internal())
-+        return MMC_ERR_NO_DEVICE;
-+
-+    mmc_info_init(&g_sd, MMC_CARD_SD);
-+    g_sd.card_ready = false;
-+    g_sd.rca = 0u;
-+
-+    error = sdcard_power_on();
-+    if (error != MMC_OK)
-+        return error;
-+
-+    error = msdc_hw_init(&g_sd);
-+    if (error != MMC_OK)
-+        return error;
-+
-+    error = msdc_command(&g_sd, MMC_CMD_GO_IDLE, 0,
-+                         MSDC_RSP_NONE, MSDC_DATA_NONE, 0, NULL);
-+    if (error != MMC_OK)
-+        return error;
-+    msdc_delay_us(2000u);
-+
-+    /* CMD8 is optional for SDSC v1.x; a timeout means legacy card. */
-+    error = msdc_command(&g_sd, SD_CMD_SEND_IF_COND, 0x1aau,
-+                         MSDC_RSP_R1, MSDC_DATA_NONE, 0, response);
-+    if (error == MMC_OK && (response[0] & 0xfffu) == 0x1aau) {
-+        cmd8_ok = 1u;
-+        ocr |= (1u << 30); /* HCS */
-+    }
-+
-+    /* ACMD41: voltage window plus HCS for SDHC/SDXC. */
-+    for (tries = 0; tries < 200u; tries++) {
-+        error = msdc_send_app_command(&g_sd, 0u, SD_ACMD_SEND_OP_COND,
-+                                      ocr, MSDC_RSP_R3, response);
-+        if (error == MMC_OK && (response[0] & MMC_OCR_BUSY))
-+            break;
-+        msdc_delay_us(10000u);
-+    }
-+    if (tries == 200u)
-+        return MMC_ERR_TIMEOUT;
-+
-+    g_sd.info.ocr = response[0];
-+    g_sd.high_capacity = (response[0] & MMC_OCR_SECTOR_MODE) != 0;
-+    g_sd.info.high_capacity = g_sd.high_capacity ? 1u : 0u;
-+    (void)cmd8_ok;
-+
-+    error = msdc_command(&g_sd, MMC_CMD_ALL_SEND_CID, 0,
-+                         MSDC_RSP_R2, MSDC_DATA_NONE, 0, g_sd.info.cid);
-+    if (error != MMC_OK)
-+        return error;
-+
-+    error = msdc_command(&g_sd, MMC_CMD_SET_RCA, 0,
-+                         MSDC_RSP_R1, MSDC_DATA_NONE, 0, response);
-+    if (error != MMC_OK)
-+        return error;
-+    rca = response[0] >> 16;
-+    if (rca == 0u)
-+        return MMC_ERR_IO;
-+    g_sd.rca = rca;
-+    g_sd.info.rca = (uint16_t)rca;
-+
-+    error = msdc_command(&g_sd, MMC_CMD_SEND_CSD, rca << 16,
-+                         MSDC_RSP_R2, MSDC_DATA_NONE, 0, g_sd.info.csd);
-+    if (error != MMC_OK)
-+        return error;
-+
-+    error = msdc_command(&g_sd, MMC_CMD_SELECT_CARD, rca << 16,
-+                         MSDC_RSP_R1B, MSDC_DATA_NONE, 0, response);
-+    if (error != MMC_OK)
-+        return error;
-+
-+    if (!g_sd.high_capacity) {
-+        error = msdc_command(&g_sd, MMC_CMD_SET_BLOCKLEN, MMC_SECTOR_SIZE,
-+                             MSDC_RSP_R1, MSDC_DATA_NONE, 0, response);
-+        if (error != MMC_OK)
-+            return error;
-+    }
-+
-+    g_sd.info.sectors = sd_capacity_sectors(g_sd.info.csd);
-+    if (g_sd.info.sectors == 0u)
-+        return MMC_ERR_UNSUPPORTED;
-+    g_sd.info.capacity_bytes = g_sd.info.sectors * MMC_SECTOR_SIZE;
-+    g_sd.info.bus_width = 1u;
-+
-+    /* Remain in the safe 1-bit legacy mode; 25 MHz is within default SD speed. */
-+    error = msdc_set_clock(&g_sd, MSDC_TRANSFER_CLOCK_HZ);
-+    if (error != MMC_OK)
-+        return error;
-+    msdc_set_bus_width(&g_sd, 1u);
-+
-+    g_sd.card_ready = true;
-+    g_sd.info.ready = 1u;
-+    return MMC_OK;
-+}
-+
-+int msdc_sd_get_info_internal(struct mmc_info *info)
-+{
-+    if (info == NULL)
-+        return MMC_ERR_INVALID;
-+    if (!g_sd.card_ready)
-+        return MMC_ERR_NOT_READY;
-+    mmc_copy_info(info, &g_sd.info);
 +    return MMC_OK;
 +}
 +
@@ -1373,25 +1059,13 @@ index 0000000..98c3d92
 +    return msdc_write_blocks(&g_emmc, lba, count, buffer);
 +}
 +
-+int msdc_sd_read_internal(uint64_t lba, uint32_t count, void *buffer)
-+{
-+    if (!g_sd.card_ready)
-+        return MMC_ERR_NOT_READY;
-+    return msdc_read_blocks(&g_sd, lba, count, buffer);
-+}
-+
-+int msdc_sd_write_internal(uint64_t lba, uint32_t count, const void *buffer)
-+{
-+    if (!g_sd.card_ready)
-+        return MMC_ERR_NOT_READY;
-+    return msdc_write_blocks(&g_sd, lba, count, buffer);
-+}
-+
 +
 +/* ------------------------------------------------------------------------- */
 +/* XNU BSD disk interface: expose the selected GPT partition read/write.      */
 +/* ------------------------------------------------------------------------- */
 +
++#define ANGELICAN_EMMC_ADT_PATH   "/angelican-emmc"
++#define ANGELICAN_EMMC_REG_SIZE   0x1000u
 +#define ANGELICAN_EMMC_NAME       "emmcroot0"
 +#define ANGELICAN_EMMC_RAW_NAME   "remmcroot0"
 +#define ANGELICAN_EMMC_IO_SECTORS 128u
@@ -1426,6 +1100,28 @@ index 0000000..98c3d92
 +{
 +    return (uint64_t)angelican_gpt_le32(p) |
 +        ((uint64_t)angelican_gpt_le32(p + 4) << 32);
++}
++
++/* Match the explicit ADT opt-in used by the SWEET UFS driver. */
++static int
++angelican_emmc_check_adt(void)
++{
++    DTEntry node;
++    uintptr_t const *reg = NULL;
++    unsigned int size = 0;
++
++    if (SecureDTLookupEntry(NULL, ANGELICAN_EMMC_ADT_PATH, &node) != kSuccess) {
++        printf("ANGELICAN eMMC: no %s node in ADT\n", ANGELICAN_EMMC_ADT_PATH);
++        return ENXIO;
++    }
++    if (SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
++        size < 2 * sizeof(uintptr_t) || reg[0] != MSDC0_BASE ||
++        reg[1] < ANGELICAN_EMMC_REG_SIZE) {
++        printf("ANGELICAN eMMC: invalid/missing reg in %s ADT node\n",
++            ANGELICAN_EMMC_ADT_PATH);
++        return ENXIO;
++    }
++    return 0;
 +}
 +
 +static int
@@ -1753,6 +1449,10 @@ index 0000000..98c3d92
 +    PE_parse_boot_argn("emmcroot", wanted, sizeof(wanted));
 +    wanted[sizeof(wanted) - 1] = '\0';
 +
++    error = angelican_emmc_check_adt();
++    if (error != 0)
++        return error;
++
 +    lck_mtx_lock(&angelican_emmc_lock);
 +    if (angelican_emmc.ready) {
 +        lck_mtx_unlock(&angelican_emmc_lock);
@@ -1809,28 +1509,27 @@ index 0000000..98c3d92
 +    return 0;
 +}
 +
-+/* Root-device hook, analogous to sweet_ufs_rootdev().  Add this to the
-+ * Angelican IOFindBSDRoot path if this partition is to be selected by rd=. */
-+int angelican_emmc_rootdev(dev_t *dev);
-+
++/* Root-device hook, analogous to sweet_ufs_rootdev(). */
 +int
 +angelican_emmc_rootdev(dev_t *dev)
 +{
 +    int error;
++
 +    if (dev == NULL)
 +        return EINVAL;
-+    if (!angelican_emmc.ready) {
-+        error = angelican_emmc_init();
-+        if (error)
-+            return error;
-+    }
++
++    /* angelican_emmc_init() serializes lazy initialization with its mutex. */
++    error = angelican_emmc_init();
++    if (error != 0)
++        return error;
++
 +    *dev = angelican_emmc.bdev;
 +    return 0;
 +}
 +
 +#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index 5219fb0..f9a9829 100644
+index 5219fb0..efc8645 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
 @@ -766,6 +766,24 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
