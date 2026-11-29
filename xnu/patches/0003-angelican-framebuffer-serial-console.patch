@@ -10,7 +10,7 @@ index 997a4ab..f9e4854 100644
 +/*****************************************************************************/
 +/* Angelican framebuffer console                                             */
 +/*****************************************************************************/
-+#define ANGELICAN_FBCON_SCALE       2u
++#define ANGELICAN_FBCON_SCALE       1u
 +#define ANGELICAN_FBCON_FG          0xFFFFFFFFu
 +#define ANGELICAN_FBCON_BG          0xFF000000u
 +
