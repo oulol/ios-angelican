@@ -1,0 +1,560 @@
+diff --git a/iokit/Kernel/arm/AngelicanCPU.cpp b/iokit/Kernel/arm/AngelicanCPU.cpp
+index 1a831a0..1e66fce 100644
+--- a/iokit/Kernel/arm/AngelicanCPU.cpp
++++ b/iokit/Kernel/arm/AngelicanCPU.cpp
+@@ -1,17 +1,19 @@
+ /*
+- * Single-CPU bring-up for angelican (Xiaomi Redmi 9C NFC, MT6765G).
++ * Eight-core bring-up for Angelican (Redmi 9C NFC, MediaTek MT6765G).
+  *
+- * The MT6765G contains eight Cortex-A53 cores in two clusters, but this
+- * driver deliberately registers only the boot CPU. Secondary-core startup,
+- * suspend/resume and PMI routing are not implemented here.
++ * The MT6765 topology is two Cortex-A53 clusters, with Aff1 selecting the
++ * cluster and Aff0 selecting one of four cores: 0x000-0x003 and 0x100-0x103.
++ * PSCI is exposed through SMC and the interrupt controller is GICv3.
+  *
+- * The platform's architected timer and SGI1 interrupt paths must already be
+- * connected to XNU's normal interrupt handling before the SGI self-test below
+- * can succeed.
++ * CPU_ON and SGI1 are supported. CPU_OFF, system suspend/resume and PMI
++ * routing remain deliberately unsupported.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+ #if defined(ANGELICAN)
++#ifndef ANGELICAN_SMP_MAX_CPUS
++#error "ANGELICAN_SMP_MAX_CPUS must be defined by ANGELICAN.h"
++#endif
+ #include <IOKit/IOCPU.h>
+ #include <IOKit/IOLib.h>
+ #include <libkern/c++/OSData.h>
+@@ -21,24 +23,92 @@
+ #include <machine/atomic.h>
+ #include <kern/clock.h>
+ #include <kern/processor.h>
++#include <kern/thread.h>
+ #include <mach/mach_time.h>
++#include <pexpert/pexpert.h>
++#include <stdint.h>
+ 
+-#ifndef ANGELICAN_IPI_SGI
+-#error "ANGELICAN_IPI_SGI must be defined by the angelican board configuration"
+-#endif
++extern "C" void angelican_secondary_entry(void);
++extern "C" boolean_t angelican_cpu_signal_is_enabled(unsigned int cpu);
++
++class AngelicanCPU;
++static AngelicanCPU *angelican_cpus[ANGELICAN_SMP_MAX_CPUS];
++static uint32_t angelican_cpus_registered;
++
++/* MT6765 firmware advertises PSCI 0.2 with the SMC conduit. */
++static int32_t
++angelican_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
++{
++	register uint64_t x0 __asm__("x0") = 0xC4000003ULL; /* CPU_ON 64 */
++	register uint64_t x1 __asm__("x1") = target;
++	register uint64_t x2 __asm__("x2") = entry;
++	register uint64_t x3 __asm__("x3") = context;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	return (int32_t)x0;
++}
++
++/* Valid MPIDRs from the MT6765 CPU description: Aff1={0,1}, Aff0={0..3}. */
++static bool
++angelican_valid_mpidr(uint32_t mpidr)
++{
++	uint32_t aff0 = mpidr & 0xff;
++	uint32_t aff1 = (mpidr >> 8) & 0xff;
++	return (mpidr & 0xffff0000U) == 0 && aff1 < 2 && aff0 < 4;
++}
++
++/* ADT/FDT reg may arrive as a big-endian OSData cell or an OSNumber. */
++static bool
++angelican_read_cpu_reg(IOService *provider, uint32_t *value)
++{
++	if (provider == NULL || value == NULL) {
++		return false;
++	}
++
++	OSNumber *number = OSDynamicCast(OSNumber, provider->getProperty("reg"));
++	if (number != NULL) {
++		uint64_t raw = number->unsigned64BitValue();
++		if (raw > UINT32_MAX) {
++			return false;
++		}
++		*value = (uint32_t)raw;
++		return true;
++	}
++
++	OSData *data = OSDynamicCast(OSData, provider->getProperty("reg"));
++	if (data == NULL || (data->getLength() != 4 && data->getLength() != 8)) {
++		return false;
++	}
++	const uint8_t *bytes = (const uint8_t *)data->getBytesNoCopy();
++	if (bytes == NULL) {
++		return false;
++	}
++
++	uint64_t raw = 0;
++	for (size_t i = 0; i < data->getLength(); i++) {
++		raw = (raw << 8) | bytes[i];
++	}
++	if (raw > UINT32_MAX) {
++		return false;
++	}
++	*value = (uint32_t)raw;
++	return true;
++}
+ 
+ class AngelicanCPU : public IOCPU {
+ 	OSDeclareDefaultStructors(AngelicanCPU);
+ 
+ 	const OSSymbol *cpuName = NULL;
++	uint32_t initialized = 0; /* release-published after initCPU queues SGI1 */
+ 
+ public:
++	static void startAll(void *arg, wait_result_t result);
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void free(void) APPLE_KEXT_OVERRIDE;
+ 	void initCPU(bool boot) APPLE_KEXT_OVERRIDE;
+ 	void quiesceCPU(void) APPLE_KEXT_OVERRIDE;
+-	kern_return_t startCPU(vm_offset_t start_paddr,
+-	    vm_offset_t arg_paddr) APPLE_KEXT_OVERRIDE;
++	kern_return_t startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr) APPLE_KEXT_OVERRIDE;
+ 	void haltCPU(void) APPLE_KEXT_OVERRIDE;
+ 	void signalCPU(IOCPU *target) APPLE_KEXT_OVERRIDE;
+ 	const OSSymbol *getCPUName(void) APPLE_KEXT_OVERRIDE;
+@@ -50,36 +120,28 @@ bool
+ AngelicanCPU::start(IOService *provider)
+ {
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
+-	if (topology == NULL || topology->boot_cpu == NULL) {
+-		IOLog("ANGELICAN CPU: missing boot CPU topology\n");
+-		return false;
++	if (topology == NULL || topology->boot_cpu == NULL || topology->num_cpus == 0) {
++		panic("ANGELICAN CPU: missing or empty CPU topology");
+ 	}
+ 
+-	const ml_topology_cpu_t *cpu = topology->boot_cpu;
+-	OSNumber *logical = OSDynamicCast(OSNumber,
+-	    provider->getProperty("logical-cpu-id"));
+-	OSData *reg = OSDynamicCast(OSData, provider->getProperty("reg"));
+-
+-	/*
+-	 * XNU's angelican ADT CPU node is expected to expose a 32-bit physical
+-	 * MPIDR affinity value in "reg" and its XNU logical ID in
+-	 * "logical-cpu-id", matching the boot CPU selected by machine startup.
+-	 */
+-	if (logical == NULL || reg == NULL ||
+-	    reg->getLength() != sizeof(uint32_t) ||
+-	    logical->unsigned32BitValue() != cpu->cpu_id ||
+-	    *(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
++	if (provider == NULL) {
++		return false;
++	}
++	OSNumber *logical = OSDynamicCast(OSNumber, provider->getProperty("logical-cpu-id"));
++	uint32_t provider_mpidr = 0;
++	if (logical == NULL || !angelican_read_cpu_reg(provider, &provider_mpidr) ||
++	    logical->unsigned32BitValue() >= topology->num_cpus) {
+ 		return false;
+ 	}
+ 
+-	/*
+-	 * This is intentionally a one-core first milestone. Do not register
+-	 * the remaining MT6765G cores until secondary startup and their interrupt
+-	 * paths are implemented and tested.
+-	 */
+-	if (topology->num_cpus != 1) {
+-		panic("ANGELICAN CPU: expected one CPU in XNU topology, found %u",
+-		    topology->num_cpus);
++	const ml_topology_cpu_t *cpu = &topology->cpus[logical->unsigned32BitValue()];
++	if (cpu->cpu_id != logical->unsigned32BitValue() ||
++	    provider_mpidr != cpu->phys_id || !angelican_valid_mpidr(cpu->phys_id)) {
++		return false;
++	}
++	if (cpu->cpu_id >= ANGELICAN_SMP_MAX_CPUS || topology->num_cpus > ANGELICAN_SMP_MAX_CPUS) {
++		panic("ANGELICAN CPU: invalid topology cpu=%u mpidr=0x%x count=%u",
++		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
+ 	}
+ 
+ 	if (!IOCPU::start(provider)) {
+@@ -108,33 +170,104 @@ AngelicanCPU::start(IOService *provider)
+ 	kern_return_t result = ml_processor_register(&info, &machProcessor,
+ 	    &ipi_handler, &pmi_handler);
+ 	if (result != KERN_SUCCESS) {
+-		panic("ANGELICAN CPU: ml_processor_register failed: %d", result);
++		panic("ANGELICAN CPU: ml_processor_register cpu=%u failed: %d",
++		    cpu->cpu_id, result);
+ 	}
+ 	if (pmi_handler != NULL) {
+ 		panic("ANGELICAN CPU: PMI routing is not implemented");
+ 	}
+ 
+-	/* Re-enter the boot CPU through cpu_machine_init -> PE_cpu_machine_init. */
+-	result = processor_start(machProcessor);
+-	if (result != KERN_SUCCESS || getCPUState() != kIOCPUStateRunning) {
+-		panic("ANGELICAN CPU: processor_start failed: %d", result);
++	/* The SGI1 path is handled directly by Angelican's GICv3 sleh_irq(). */
++	registerService();
++	__atomic_store_n(&angelican_cpus[cpu->cpu_id], this, __ATOMIC_RELEASE);
++	__atomic_add_fetch(&angelican_cpus_registered, 1, __ATOMIC_ACQ_REL);
++
++	if (cpu == topology->boot_cpu) {
++		thread_t thread;
++		result = kernel_thread_start(&AngelicanCPU::startAll, NULL, &thread);
++		if (result != KERN_SUCCESS) {
++			panic("ANGELICAN CPU: cannot create startup thread: %d", result);
++		}
++		thread_deallocate(thread);
++	}
++	return true;
++}
++
++/* Do not wait in a nub's start(): IOKit matching may be serialized. */
++void
++AngelicanCPU::startAll(void *arg __unused, wait_result_t result __unused)
++{
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	if (topology == NULL || topology->boot_cpu == NULL || topology->num_cpus == 0 ||
++	    topology->num_cpus > ANGELICAN_SMP_MAX_CPUS) {
++		panic("ANGELICAN CPU: invalid topology in startAll");
++	}
++
++	uint32_t requested = 1;
++	PE_parse_boot_argn("cpus", &requested, sizeof(requested));
++	IOLog("ANGELICAN CPU: requested=%u selected=%u (MT6765 limit=%u)\n",
++	    requested, topology->num_cpus, ANGELICAN_SMP_MAX_CPUS);
++
++	uint64_t deadline;
++	nanoseconds_to_deadline(10 * NSEC_PER_SEC, &deadline);
++	while (__atomic_load_n(&angelican_cpus_registered, __ATOMIC_ACQUIRE) != topology->num_cpus) {
++		if (mach_absolute_time() > deadline) {
++			for (unsigned int i = 0; i < topology->num_cpus; i++) {
++				unsigned int id = topology->cpus[i].cpu_id;
++				if (id >= ANGELICAN_SMP_MAX_CPUS ||
++				    __atomic_load_n(&angelican_cpus[id], __ATOMIC_ACQUIRE) == NULL) {
++					IOLog("ANGELICAN CPU: cpu=%u NOT registered (IOKit matching timeout)\n", id);
++				}
++			}
++			panic("ANGELICAN CPU: CPU registration timeout");
++		}
++		IOSleep(1);
++	}
++
++	/* The Redmi 9C NFC boots from MPIDR 0x000 (cluster 0, core 0). */
++	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
++		panic("ANGELICAN CPU: expected boot MPIDR 0 and logical CPU 0");
+ 	}
+ 
++	for (unsigned int i = 0; i < topology->num_cpus; i++) {
++		unsigned int id = topology->cpus[i].cpu_id;
++		if (id >= ANGELICAN_SMP_MAX_CPUS) {
++			panic("ANGELICAN CPU: invalid logical CPU id %u", id);
++		}
++		AngelicanCPU *cpu = __atomic_load_n(&angelican_cpus[id], __ATOMIC_ACQUIRE);
++		if (cpu == NULL) {
++			panic("ANGELICAN CPU: cpu=%u was not registered", id);
++		}
++
++		kern_return_t kr = processor_start(cpu->machProcessor);
++		if (kr != KERN_SUCCESS) {
++			panic("ANGELICAN CPU: cpu=%u processor_start failed: %d", id, kr);
++		}
++
++		/* processor_start() is asynchronous for secondary CPUs in this XNU. */
++		nanoseconds_to_deadline(5 * NSEC_PER_SEC, &deadline);
++		while (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 ||
++		    !angelican_cpu_signal_is_enabled(id)) {
++			if (mach_absolute_time() > deadline) {
++				IOLog("ANGELICAN CPU: cpu=%u mpidr=0x%x NOT alive after 5s\n",
++				    id, topology->cpus[i].phys_id);
++				panic("ANGELICAN CPU: cpu=%u startup timeout (PSCI/reset/MMU/GIC/SGI)", id);
++			}
++			IOSleep(1);
++		}
++		IOLog("ANGELICAN CPU: cpu=%u mpidr=0x%x came alive; SGI1 OK\n",
++		    id, topology->cpus[i].phys_id);
++	}
++
++	/* Publish exactly once, only after every selected CPU completed initCPU(). */
+ 	ml_cpu_init_completed();
+-	cpusRunning();
+-	registerService();
++	__atomic_load_n(&angelican_cpus[topology->boot_cpu->cpu_id],
++	    __ATOMIC_ACQUIRE)->cpusRunning();
+ 	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
+-
+-	/*
+-	 * The XNU topology must itself describe only the boot CPU at this stage;
+-	 * max_cpu_id must therefore also reflect that single-CPU topology.
+-	 */
+ 	ml_set_max_cpus(topology->max_cpu_id + 1);
+-
+-	IOLog("ANGELICAN CPU: boot CPU %u (MPIDR 0x%x), Cortex-A53, "
+-	    "SGI%u verified; initialization complete\n",
+-	    getCPUNumber(), cpu->phys_id, ANGELICAN_IPI_SGI);
+-	return true;
++	IOLog("ANGELICAN CPU: %u/%u CPUs initialized, SGI1 verified\n",
++	    topology->num_cpus, topology->num_cpus);
++	thread_terminate(current_thread());
+ }
+ 
+ void
+@@ -148,69 +281,79 @@ void
+ AngelicanCPU::initCPU(bool boot)
+ {
+ 	if (!boot) {
+-		panic("ANGELICAN CPU: resume is not implemented");
++		panic("ANGELICAN CPU: cpu=%u resume is not implemented", getCPUNumber());
+ 	}
+-
+ 	assert(cpu_number() == (int)getCPUNumber());
+-	assert(ml_get_interrupts_enabled());
+ 	ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
+ 
+ 	/*
+-	 * Exercise the same SGI1 path used for CPU signalling. This requires
+-	 * ANGELICAN_IPI_SGI to match the SGI ID dispatched by the platform IRQ
+-	 * handler, and Group-1 interrupts to be enabled at the CPU interface.
++	 * CPU startup can reach initCPU with DAIF.I masked. Queue the self-SGI
++	 * and return; startAll observes delivery after the CPU unmasks IRQs.
+ 	 */
+-	uint64_t deadline;
+-	nanoseconds_to_deadline(NSEC_PER_SEC, &deadline);
+ 	signalCPU(this);
+-
+-	while (!ml_cpu_signal_is_enabled()) {
+-		if (mach_absolute_time() > deadline) {
+-			panic("ANGELICAN CPU: SGI%u self-test timed out",
+-			    ANGELICAN_IPI_SGI);
+-		}
+-		__asm__ volatile("yield");
+-	}
+-
+ 	setCPUState(kIOCPUStateRunning);
++	kprintf("ANGELICAN CPU: cpu=%u entered initCPU mpidr=0x%llx EL%llu IRQs=%u\n",
++	    getCPUNumber(), __builtin_arm_rsr64("MPIDR_EL1") & 0xffffULL,
++	    __builtin_arm_rsr64("CurrentEL") >> 2, ml_get_interrupts_enabled());
++	__atomic_store_n(&initialized, 1, __ATOMIC_RELEASE);
+ }
+ 
+ void
+ AngelicanCPU::signalCPU(IOCPU *target)
+ {
+-	/* Only the boot CPU is registered by this driver. */
+-	if (target != this || cpu_number() != (int)getCPUNumber()) {
+-		panic("ANGELICAN CPU: secondary CPU signalling is not implemented");
++	if (target == NULL) {
++		panic("ANGELICAN CPU: NULL SGI target");
++	}
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	unsigned int logical = target->getCPUNumber();
++	if (topology == NULL || logical >= topology->num_cpus) {
++		panic("ANGELICAN CPU: invalid SGI target %u", logical);
+ 	}
+ 
+-	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
++	/* Use the TARGET MPIDR, including Aff1, not the sender's MPIDR. */
++	uint64_t mpidr = topology->cpus[logical].phys_id;
+ 	unsigned int aff0 = (unsigned int)(mpidr & 0xff);
+-	if (aff0 >= 16) {
+-		panic("ANGELICAN CPU: SGI target requires unsupported range selector");
++	if (!angelican_valid_mpidr((uint32_t)mpidr) || aff0 >= 16) {
++		panic("ANGELICAN CPU: invalid SGI target MPIDR 0x%llx", mpidr);
+ 	}
+ 
+-	/*
+-	 * GICv3 ICC_SGI1R_EL1 encoding:
+-	 * Aff3[39:32], Aff2[23:16], Aff1[15:8], INTID[27:24],
+-	 * and the Aff0 target-list bit. The boot CPU targets itself.
+-	 */
+-	uint64_t sgi =
+-	    (((mpidr >> 32) & 0xff) << 48) |
++	uint64_t sgi = (((mpidr >> 32) & 0xff) << 48) |
+ 	    (((mpidr >> 16) & 0xff) << 32) |
+ 	    (((mpidr >> 8) & 0xff) << 16) |
+-	    ((uint64_t)ANGELICAN_IPI_SGI << 24) |
+-	    (1ULL << aff0);
+-
++	    ((uint64_t)ANGELICAN_IPI_SGI << 24) | (1ULL << aff0);
+ 	__builtin_arm_dsb(DSB_ISHST);
+ 	__builtin_arm_wsr64("ICC_SGI1R_EL1", sgi);
+ 	__builtin_arm_isb(ISB_SY);
+ }
+ 
+ kern_return_t
+-AngelicanCPU::startCPU(vm_offset_t start_paddr __unused,
+-    vm_offset_t arg_paddr __unused)
++AngelicanCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ {
+-	return KERN_NOT_SUPPORTED;
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	if (topology == NULL || getCPUNumber() >= topology->num_cpus) {
++		panic("ANGELICAN CPU: invalid CPU number in startCPU");
++	}
++	const ml_topology_cpu_t *cpu = &topology->cpus[getCPUNumber()];
++	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == 0 ||
++	    !angelican_valid_mpidr(cpu->phys_id) ||
++	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0) {
++		panic("ANGELICAN CPU: cpu=%u unsupported restart", getCPUNumber());
++	}
++
++	vm_offset_t entry = ml_static_vtop((vm_offset_t)&angelican_secondary_entry);
++	if (entry == 0) {
++		panic("ANGELICAN CPU: cpu=%u has invalid secondary entry", getCPUNumber());
++	}
++	IOLog("ANGELICAN CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\n",
++	    getCPUNumber(), cpu->phys_id, (uint64_t)entry, getCPUNumber());
++	__builtin_arm_dsb(DSB_SY);
++	int32_t rc = angelican_psci_cpu_on(cpu->phys_id, entry, getCPUNumber());
++	IOLog("ANGELICAN CPU: cpu=%u PSCI CPU_ON rc=%d\n", getCPUNumber(), rc);
++	if (rc != 0) {
++		panic("ANGELICAN CPU: cpu=%u NOT alive: PSCI CPU_ON rc=%d",
++		    getCPUNumber(), rc);
++	}
++	return KERN_SUCCESS;
+ }
+ 
+ void
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 94e9130..bac74b0 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -922,6 +922,18 @@ cpu_start(int cpu)
+ 
+ 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
+ 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
++#if defined(ANGELICAN)
++		/* The reset stub reads these through physical addresses with caches off. */
++		extern uint8_t bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE];
++		CleanPoC_DcacheRegion_Force((vm_offset_t)CpuDataEntries, sizeof(CpuDataEntries));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)BootArgs, sizeof(*BootArgs));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)&sysreg_restore, sizeof(sysreg_restore));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)bootstrap_pagetables, BOOTSTRAP_TABLE_SIZE);
++		__builtin_arm_dsb(DSB_SY);
++#endif
+ #if defined(KERNEL_INTEGRITY_CTRR)
+ 
+ 		/* First CPU being started within a cluster goes ahead to lock CTRR for cluster;
+@@ -949,6 +961,20 @@ cpu_start(int cpu)
+ 	return KERN_SUCCESS;
+ }
+ 
++#if defined(ANGELICAN)
++/* The self-SGI clears SIGPdisabled after local IRQs are unmasked. */
++boolean_t angelican_cpu_signal_is_enabled(unsigned int cpu);
++boolean_t
++angelican_cpu_signal_is_enabled(unsigned int cpu)
++{
++	if (cpu >= ANGELICAN_SMP_MAX_CPUS) {
++		return FALSE;
++	}
++	cpu_data_t *cdp = CpuDataEntries[cpu].cpu_data_vaddr;
++	return cdp != NULL && !(os_atomic_load(&cdp->cpu_signal, acquire) & SIGPdisabled);
++}
++#endif
++
+ 
+ void
+ cpu_timebase_init(boolean_t from_boot)
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 5106d02..4df27ac 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -954,6 +954,16 @@ ml_parse_cpu_topology(void)
+ 	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
+ 	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
+ 
++#if defined(ANGELICAN)
++	/* Safe default: one core unless cpus=N explicitly opts into MT6765 SMP. */
++	if (!cpus_boot_arg_present || cpu_boot_arg == 0) {
++		cpu_boot_arg = 1;
++	}
++	if (cpu_boot_arg > ANGELICAN_SMP_MAX_CPUS) {
++		cpu_boot_arg = ANGELICAN_SMP_MAX_CPUS;
++	}
++#endif
++
+ 	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
+ 	// so that we trigger a panic later in the boot process, once serial is enabled.
+ 	if (cpus_boot_arg_present && cpumask_boot_arg_present) {
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index c8655eb..9992d30 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -332,6 +332,56 @@ LEXT(LowExceptionVectorBase)
+ LEXT(bootstrap_instructions)
+ 
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) */
++#if defined(ANGELICAN)
++/* PSCI CPU_ON entry (physical): x0=context_id, no stack, MMU/caches off.
++ * This is distinct from __start, whose x0 argument is the boot_args PA.
++ * MT6765 firmware may enter at EL1 or EL2; normalize both paths to EL1h.
++ */
++	.align 2
++	.globl EXT(angelican_secondary_entry)
++LEXT(angelican_secondary_entry)
++	msr		DAIFSet, #0xf
++	mrs		x1, CurrentEL
++	cmp		x1, #0x4
++	b.eq	Langelican_secondary_el1
++	cmp		x1, #0x8
++	b.ne	Langelican_secondary_bad_el
++	adrp	x1, EXT(LowExceptionVectorBase)@page
++	add		x1, x1, EXT(LowExceptionVectorBase)@pageoff
++	msr		VBAR_EL2, x1
++	/* No stage 2, AArch64 EL1, no EL2 interrupt or FP/debug traps. */
++	mov		x1, #(1 << 31)
++	msr		HCR_EL2, x1
++	msr		VTTBR_EL2, xzr
++	msr		CPTR_EL2, xzr
++	msr		MDCR_EL2, xzr
++	mov		x1, #3
++	msr		CNTHCTL_EL2, x1
++	msr		CNTVOFF_EL2, xzr
++	/* Allow EL1 to use the GICv3 system-register interface. */
++	mrs		x1, ICC_SRE_EL2
++	orr		x1, x1, #1
++	orr		x1, x1, #8
++	msr		ICC_SRE_EL2, x1
++	isb
++	/* Cortex-A53 SCTLR_EL1 RES1 bits; MMU, D-cache and I-cache remain off. */
++	MOV64	x1, 0x30d00800
++	msr		SCTLR_EL1, x1
++	isb
++	adrp	x1, Langelican_secondary_el1@page
++	add		x1, x1, Langelican_secondary_el1@pageoff
++	msr		ELR_EL2, x1
++	mov		x1, #0x3c5			// DAIF masked, AArch64 EL1h
++	msr		SPSR_EL2, x1
++	eret
++Langelican_secondary_bad_el:
++	b		.
++Langelican_secondary_el1:
++	/* x0 is unused; LowResetVectorBase identifies the CPU from MPIDR_EL1. */
++	msr		SPSel, #1
++	b		EXT(LowResetVectorBase)
++#endif /* ANGELICAN */
++
+ 	.align 2
+ 	.globl EXT(resume_idle_cpu)
+ LEXT(resume_idle_cpu)
+@@ -854,6 +904,12 @@ common_start:
+ 	ic		iallu
+ #endif
+ 
++#if defined(ANGELICAN)
++	/* Complete local TLB/I-cache invalidation before enabling the MMU. */
++	dsb		sy
++	isb
++#endif
++
+ 	/* If x21 is not 0, then this is either the start_cpu path or
+ 	 * the resume_idle_cpu path.  cpu_ttep should already be
+ 	 * populated, so just switch to the kernel_pmap now.
