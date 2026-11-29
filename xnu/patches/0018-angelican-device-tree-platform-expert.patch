@@ -13,10 +13,10 @@ index ec635f2..6c7c697 100644
  	 * consistent instead. */
 diff --git a/iokit/Kernel/arm/AngelicanPlatformExpert.cpp b/iokit/Kernel/arm/AngelicanPlatformExpert.cpp
 new file mode 100644
-index 0000000..1cd8649
+index 0000000..be22598
 --- /dev/null
 +++ b/iokit/Kernel/arm/AngelicanPlatformExpert.cpp
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,82 @@
 +/*
 + * Minimal device-tree platform expert for Redmi 9C NFC (angelican).
 + * Uses XNU's normal platform, power-domain and nub initialization. Hardware
@@ -25,19 +25,20 @@ index 0000000..1cd8649
 +#include <pexpert/arm64/board_config.h>
 +
 +#if defined(ANGELICAN)
-+#include <IOKit/IOPlatformExpert.h>
 +#include <IOKit/pwr_mgt/RootDomain.h>
++#include <IOKit/IOPlatformExpert.h>
 +#include <IOKit/IODeviceTreeSupport.h>
 +#include <IOKit/IOLib.h>
 +
 +class AngelicanPlatformExpert : public IODTPlatformExpert {
-+	OSDeclareDefaultStructors(AngelicanPlatformExpert);
++    OSDeclareDefaultStructors(AngelicanPlatformExpert);
 +
 +public:
-+	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-+	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
-+	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
-+	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++    bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++    void PMInstantiatePowerDomains(void) APPLE_KEXT_OVERRIDE;
++    void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
++    const char *deleteList(void) APPLE_KEXT_OVERRIDE;
++    const char *excludeList(void) APPLE_KEXT_OVERRIDE;
 +};
 +
 +OSDefineMetaClassAndStructors(AngelicanPlatformExpert, IODTPlatformExpert);
