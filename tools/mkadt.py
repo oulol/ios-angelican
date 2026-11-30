@@ -310,6 +310,7 @@ def build_angelica_adt(hw, args):
             ("compatible", cstr("arm,cortex-a53") + cstr("ARM,v8")),
             ("reg", u32(mpidr)),
             ("cpu-id", u32(logical_id)),
+            ("logical-cpu-id", u32(logical_id)),
             ("cluster-id", u32(cluster)),
             ("cluster-type", u32(0)),
             ("die-cluster-id", u32(0)),
@@ -362,6 +363,11 @@ def build_angelica_adt(hw, args):
         ("button-names", cstr("volup") + cstr("voldown") + cstr("hold")),
         ("home-button-type", u32(0)),
     ])
+
+    sdcard = make_node("angelican-sdcard", [
+        prop_phandle(ph),
+        ("reg", u64(0x11240000, 0x10000)),
+    ])
     product = []
     # Reuse D22AP /product only if the user's local Apple ADT is available.
     # This is userland compatibility metadata, not Angelica hardware data.
@@ -389,7 +395,7 @@ def build_angelica_adt(hw, args):
         ("#address-cells", u32(2)),
         ("#size-cells", u32(2)),
     ]
-    children = [chosen, defaults, cpus, arm_io, fbcon, buttons] + pram + product
+    children = [chosen, defaults, cpus, arm_io, fbcon, buttons, sdcard] + pram + product
     return make_node("device-tree", root_props, children)
 
 
