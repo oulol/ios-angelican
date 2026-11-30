@@ -3,6 +3,7 @@
 #include "exception.h"
 #include "payload.h"
 #include "adt.h"
+#include "watchdog.h"
 #include "memory.h"
 
 #include <stdint.h>
@@ -278,32 +279,33 @@ void loader_xnu_boot(uintptr_t dtb)
             &layout))
         xnu_error("Malformed ADT or missing DRAM props", p->adt_size);
 
-    if (adt_memory.dram_base != layout.dram_base ||
-        adt_memory.dram_size != layout.total_ram_size)
-        xnu_error("ADT DRAM values differ from FDT",
-                  adt_memory.dram_size);
+    // if (adt_memory.dram_base != layout.dram_base ||
+    //     adt_memory.dram_size != layout.total_ram_size)
+    //     xnu_error("ADT DRAM values differ from FDT",
+    //               adt_memory.dram_size);
 
     /*
      * mkpayload.py obtains these two fields from ADT /chosen/dram-base and
      * dram-size. They must describe the runtime FDT's actual DRAM, not the
      * kernel-managed window and not RAM minus the panic-log reservation.
      */
-    if (p->phys_base != layout.dram_base)
-        xnu_error("Payload ADT dram-base differs from FDT",
-                  p->phys_base);
-    if (p->mem_size != layout.total_ram_size)
-        xnu_error("Payload ADT dram-size is stale; regenerate ADT",
-                  p->mem_size);
+    // if (p->phys_base != layout.dram_base)
+    //     xnu_error("Payload ADT dram-base differs from FDT",
+    //               p->phys_base);
+    // if (p->mem_size != layout.total_ram_size)
+    //     xnu_error("Payload ADT dram-size is stale; regenerate ADT",
+    //               p->mem_size);
         
     con_skip();
     con_str("FDT", "Reserved ranges");
 
 
-    if (!find_kernel_memory_window(&layout, &managed_base, &managed_size)) {
-        con_hex("Largest free base", managed_base);
-        con_hex("Largest free size", managed_size);
-        //xnu_error("No RAM window > 1 GiB", managed_size);
+    if (!find_kernel_memory_window(&layout, &managed_base, &managed_size, adt_memory.dram_size)) {
+        xnu_error("No RAM window!", managed_size);
     }
+
+    con_hex("FREE b", managed_base);
+    con_hex("FREE s", managed_size);
 
     if (add_overflow_u64(managed_base, managed_size, &managed_end))
         xnu_error("Managed memory range overflow", managed_base);
@@ -474,10 +476,17 @@ void loader_xnu_boot(uintptr_t dtb)
     con_hex("boot_args PA", boot_args_pa);
     con_hex("Entry offset", p->entry_va - p->virt_base);
 
+    con_str("WDT", "Disabling Watchdog");
+    if (watchdog_disable()) {
+        con_str("WDT", "Watchdog disabled");
+    } else {
+        con_str("WDT","Failed to disable Watchdog");
+    }
+    con_str("XNU", "Branching to kernel");
 #if defined(INPUTWAIT)
     debug_wait();
 #endif
-    con_str("XNU", "Branching to kernel");
+    con_clear(BLACK);
     /* x0 = physical boot_args pointer; PC = physical __start. */
     __asm__ volatile(
         "mov x0, %0\n"

@@ -14,7 +14,9 @@
 #define WDT_BASE                ((uintptr_t)0x10007000)
 #define WDT_RST_OFFSET          0x08
 #define WDT_REFRESH_KEY         0x1971
-
+#define WDT_MODE_OFFSET  0x00
+#define WDT_MODE_EN      (1u << 0)
+#define WDT_MODE_KEY     0x22000000u
 #define WDT_REFRESH_INTERVAL_MS 100ULL
 #define DEFAULT_TIMER_FREQ      13000000ULL
 
@@ -96,4 +98,20 @@ void watchdog_service(void)
 {
     *wdt_register(WDT_RST_OFFSET) = WDT_REFRESH_KEY;
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+int watchdog_disable(void)
+{
+    volatile uint32_t *mode = wdt_register(WDT_MODE_OFFSET);
+
+    uint32_t value = *mode;
+    value &= ~WDT_MODE_EN;
+    value |= WDT_MODE_KEY;
+
+    __asm__ volatile("dsb sy" ::: "memory");
+    *mode = value;
+    __asm__ volatile("dsb sy\nisb" ::: "memory");
+
+    /* Verify that the watchdog enable bit is actually cleared. */
+    return ((*mode & WDT_MODE_EN) == 0);
 }
