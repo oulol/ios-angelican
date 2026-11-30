@@ -59,6 +59,8 @@ int adt_walk_node(const uint8_t *blob, uint32_t blob_size,
     for (uint32_t i = 0; i < nprops; i++) {
         const uint8_t *prop_name;
         const uint8_t *value;
+        const uint8_t *reg_value = NULL;
+        uint32_t reg_length = 0;
         uint32_t size_field, length, padded;
 
         if (*offset > blob_size || blob_size - *offset < 36)
@@ -87,19 +89,21 @@ int adt_walk_node(const uint8_t *blob, uint32_t blob_size,
                    adt_fixed_name_equal(prop_name, "dram-size")) {
             dram_size_value = value;
             dram_size_len = length;
-        } else if (adt_fixed_name_equal(prop_name, "reg") &&
-                length >= 16 && (length % 16) == 0 &&
-                node_name &&
-                (adt_value_equal(node_name, node_name_len, "pram") ||
-                    adt_value_equal(node_name, node_name_len, "angelican-fbcon"))) {
+        } else if (adt_fixed_name_equal(prop_name, "reg")) {
+            reg_value = value;
+            reg_length = length;
+        }
+        if (reg_value && node_name &&
+            reg_length >= 16 && (reg_length % 16) == 0 &&
+            (adt_value_equal(node_name, node_name_len, "pram") ||
+            adt_value_equal(node_name, node_name_len, "angelican-fbcon"))) {
 
-            for (uint32_t reg_off = 0; reg_off < length; reg_off += 16) {
-                uint64_t base = adt_le64(value + reg_off);
-                uint64_t size = adt_le64(value + reg_off + 8);
+            for (uint32_t reg_off = 0; reg_off < reg_length; reg_off += 16) {
+                uint64_t base = adt_le64(reg_value + reg_off);
+                uint64_t size = adt_le64(reg_value + reg_off + 8);
 
-                if (!fdt_add_range(layout->reserved,
-                                &layout->reserved_count,
-                                FDT_MAX_RESERVED, base, size))
+                if (!fdt_add_range(layout->reserved, &layout->reserved_count,
+                        FDT_MAX_RESERVED, base, size))
                     return 0;
             }
         }
