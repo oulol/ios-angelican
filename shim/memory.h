@@ -1,8 +1,7 @@
 #include <stdint.h>
 #include "fdt.h"
 
-#define PAGE_16K 0x4000ULL
-#define ONE_GIB  0x40000000ULL
+#define PAGE_SIZE 0x1000ULL
 
 int add_overflow_u64(uint64_t a, uint64_t b, uint64_t *result);
 
@@ -23,4 +22,5 @@ int translate_address(uint64_t virt_base, uint64_t phys_base,
 
 int find_kernel_memory_window(fdt_layout_t *layout,
                               uint64_t *base_out,
-                              uint64_t *size_out);
+                              uint64_t *size_out,
+                              uint64_t target);

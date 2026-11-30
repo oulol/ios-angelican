@@ -74,7 +74,8 @@ void sort_ranges(struct phys_range *ranges, uint32_t count)
 int find_kernel_memory_window(
     fdt_layout_t *layout,
     uint64_t *base_out,
-    uint64_t *size_out
+    uint64_t *size_out,
+    uint64_t target
 ) {
     if (!base_out || !size_out)
         return 0;
@@ -131,10 +132,10 @@ int find_kernel_memory_window(
         // Check the gap before this reservation.
         if (reserved_base > cursor) {
             uint64_t aligned_base =
-                (cursor + PAGE_16K - 1) & ~(PAGE_16K - 1);
+                (cursor + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 
             uint64_t aligned_end =
-                reserved_base & ~(PAGE_16K - 1);
+                reserved_base & ~(PAGE_SIZE - 1);
 
             if (aligned_end > aligned_base) {
                 uint64_t gap_size = aligned_end - aligned_base;
@@ -157,10 +158,10 @@ int find_kernel_memory_window(
     // Check the remaining RAM after the final reservation.
     if (cursor < ram_end) {
         uint64_t aligned_base =
-            (cursor + PAGE_16K - 1) & ~(PAGE_16K - 1);
+            (cursor + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 
         uint64_t aligned_end =
-            ram_end & ~(PAGE_16K - 1);
+            ram_end & ~(PAGE_SIZE - 1);
 
         if (aligned_end > aligned_base) {
             uint64_t gap_size = aligned_end - aligned_base;
@@ -172,8 +173,12 @@ int find_kernel_memory_window(
         }
     }
 
+    if (best_size > target) {
+        best_size = target;
+    }
+
     *base_out = best_base;
     *size_out = best_size;
 
-    return best_size > ONE_GIB;
+    return best_size != 0;
 }
