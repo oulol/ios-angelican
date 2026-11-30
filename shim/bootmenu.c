@@ -20,6 +20,8 @@
 #define XNU "iOS (XNU)"
 #define AUTOBOOT_TIMER 8
 
+#define BOOTMENU_OFFSET 4
+
 int menu_option_count(bool android, bool xnu)
 {
     return (android ? 1 : 0) +
@@ -35,8 +37,10 @@ static void panic(const char *reason) {
 void
 drawmenu(int selected, bool android, bool xnu, int timer)
 {
+    con_top();
+    con_skip_amt(BOOTMENU_OFFSET + 3);
     int index = 0;
-    char selected_marker[8] = "      > ";
+    char selected_marker[9] = "      > ";
 
     if (timer > 0) {
         int n = timer;
@@ -66,6 +70,11 @@ drawmenu(int selected, bool android, bool xnu, int timer)
         MENU_ITEM(XNU)
     }
 
+    if (!android && !xnu) {
+        con_str("", "No compatible payload found.");
+        con_str("", "Use mkpayload.py to build one");
+    }
+
     con_str("", "----------");
     MENU_ITEM("Restart");
     MENU_ITEM("Fastboot");
@@ -73,15 +82,17 @@ drawmenu(int selected, bool android, bool xnu, int timer)
 
     if (timer > 0) {
         con_skip();
-        con_str("", "Selected option will boot automatically");
-        con_skip_amt(-2);
+        con_str("", "Selected option will autoboot");
+    } else {
+        con_str("", "");
+        con_str("", "");
     }
-    con_skip_amt(-(index + 1));
 }
 
 static void select(bool android, bool xnu, int selected, struct payload *payload) {
     int index = 0;
 
+    con_top();
     if (android) {
         if (selected == index) {
             loader_android_boot(payload);
@@ -117,12 +128,11 @@ static void select(bool android, bool xnu, int selected, struct payload *payload
 
 void
 bootmenu(void) {
-    
     watchdog_init();
-    con_skip_amt(19);
+    con_top();
+    con_skip_amt(BOOTMENU_OFFSET);
     con_str("Welcome", "to ios-angelican boot menu!");
     con_str("", "Select an option:");
-    con_skip();
     
     static int selected = 0;
 
@@ -149,11 +159,6 @@ bootmenu(void) {
         android = false;
     } else {
         android = payload->has_android == 1;
-    }
-
-    if (!android && !xnu) {
-        con_str("", "No compatible payload found.");
-        con_str("", "Use mkpayload.py to build one with XNU and optionally Android.");
     }
 
     int option_count = menu_option_count(android, xnu);
