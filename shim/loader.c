@@ -14,6 +14,11 @@
 
 #include <stdint.h>
 
+#if defined(ANGELICAN)
+    ANGELICAN_MARKER x9, 0, x10, x11, x12, w13
+#endif
+
+
 /* -------------------------------------------------------------------------- */
 /* Configuration                                                              */
 /* -------------------------------------------------------------------------- */
@@ -134,6 +139,12 @@ static void loader_enter_el1(void)
      * - DAIF masked during early initialization.
      */
     __asm__ volatile(
+        "mrs x5, ICC_SRE_EL2\n"
+        "orr x5, x5, #1\n"
+        "orr x5, x5, #8\n"
+        "msr ICC_SRE_EL2, x5\n"
+        "isb\n"
+
         "msr HCR_EL2, %0\n"
         "msr SP_EL1, %1\n"
         "msr VBAR_EL1, %2\n"
@@ -143,11 +154,11 @@ static void loader_enter_el1(void)
         "eret\n"
         :
         : "r"(hcr),
-          "r"(stack_top),
-          "r"(vector_base),
-          "r"(entry),
-          "r"(EL2_TO_EL1_SPSR)
-        : "memory"
+        "r"(stack_top),
+        "r"(vector_base),
+        "r"(entry),
+        "r"(EL2_TO_EL1_SPSR)
+        : "x5", "memory"
     );
 
     __builtin_unreachable();
@@ -265,17 +276,5 @@ void minimal_el1_main(void)
     
     con_top();
     con_str("XNU", "XNU returned");
-
-    for (;;) {
-        watchdog_service();
-
-        uint64_t now = watchdog_read_counter();
-
-        if ((now - last_power_poll) >= poll_interval) {
-            last_power_poll = now;
-            power_poll();
-        }
-
-        __asm__ volatile("yield");
-    }
+    wait_loop();
 }
