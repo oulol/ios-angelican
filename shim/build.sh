@@ -321,3 +321,4 @@ fi
 
 echo
 stat -c '%n: %s bytes' "$OUTPUT"
+echo -e '\a'
