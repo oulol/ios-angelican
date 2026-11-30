@@ -280,7 +280,9 @@ void debug_wait() {
 
             __asm__ volatile("yield");
         }
-
+        if (volume_up_button_pressed()) {
+            power_reset();
+        }
         if (volume_down_button_pressed()) {
             con_clear_row();
             con_up();
