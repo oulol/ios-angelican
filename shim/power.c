@@ -32,10 +32,31 @@
 #define WDT_SWRST_OFFSET        0x014
 #define WDT_SWRST_KEY           0x1209
 
-#define MT6357_RTC_PDN1       0x05B4
-#define MT6357_RTC_WRTGR      0x05C2
-
 #define RTC_PDN1_FASTBOOT     (1U << 13)
+
+
+/* RTC */
+#define MT6357_RTC_PROT   0x05BC
+#define MT6357_RTC_PDN1   0x05B4
+#define MT6357_RTC_WRTGR  0x05C2
+#define MT6357_RTC_BBPU       0x0588
+#define MT6357_RTC_AL_MASK    0x0590
+#define MT6357_RTC_AL_SEC     0x05A0
+
+#define MT6357_PPCCTL0        0x0A08
+
+#define RTC_BBPU_PWREN        (1U << 0)
+#define RTC_BBPU_CLR          (1U << 1)
+#define RTC_BBPU_RELOAD       (1U << 5)
+#define RTC_BBPU_CBUSY        (1U << 6)
+#define RTC_BBPU_KEY          0x4300
+
+#define RTC_AL_MASK_DOW       (1U << 4)
+
+#define RTC_AL_SEC_2SEC_EN    (1U << 8)
+#define RTC_AL_SEC_AUTO_PDN   (1U << 6)
+
+#define PMIC_RG_PWRHOLD       (1U << 0)
 
 
 static inline volatile uint32_t *pwrap_register(uintptr_t offset)
@@ -109,11 +130,28 @@ static int pwrap_write(uint16_t address, uint16_t value)
     return pwrap_wait_for_state(WACS_FSM_IDLE);
 }
 
-#define MT6357_RTC_PROT   0x05BC
-#define MT6357_RTC_PDN1   0x05B4
-#define MT6357_RTC_WRTGR  0x05C2
+static int rtc_wait_clear(uint16_t address,
+                          uint16_t mask,
+                          uint64_t timeout_ticks)
+{
+    uint64_t start = watchdog_read_counter();
 
-#define RTC_PDN1_FASTBOOT (1U << 13)
+    for (;;) {
+        uint16_t value;
+
+        if (pwrap_read(address, &value) != POWER_SUCCESS)
+            return POWER_ERROR_PMIC;
+
+        if (!(value & mask))
+            return POWER_SUCCESS;
+
+        if (watchdog_read_counter() - start >= timeout_ticks)
+            return POWER_ERROR_POLL;
+
+        watchdog_service();
+        __asm__ volatile("yield");
+    }
+}
 
 static int rtc_write(uint16_t address, uint16_t value)
 {
@@ -123,9 +161,19 @@ static int rtc_write(uint16_t address, uint16_t value)
     if (pwrap_write(MT6357_RTC_WRTGR, 1) != POWER_SUCCESS)
         return POWER_ERROR_PMIC;
 
-    return POWER_SUCCESS;
-}
+    __asm__ volatile("dsb sy" ::: "memory");
 
+    uint64_t timeout = watchdog_read_frequency();
+
+    if (!timeout)
+        timeout = 13000000ULL;
+
+    return rtc_wait_clear(
+        MT6357_RTC_BBPU,
+        RTC_BBPU_CBUSY,
+        timeout
+    );
+}
 
 #define KPD_BASE             0x10010000UL
 #define KPD_KP_MEM1          0x004
@@ -243,24 +291,77 @@ error:
     return;
 }
 
-void power_poll(void)
+void power_off(void)
 {
-    static int error_reported = 0;
+    uint16_t value;
+    uint64_t frequency = watchdog_read_frequency();
 
-    int result = power_button_pressed();
+    if (!frequency)
+        frequency = 13000000ULL;
 
-    if (result < 0) {
-        if (!error_reported) {
-            con_str("POWER", "PWRAP ERROR");
-            error_reported = 1;
-        }
-        return;
-    }
+    con_str("POWER", "Preparing shutdown...");
 
-    error_reported = 0;
+    /* Unlock RTC write protection. */
+    if (rtc_write(MT6357_RTC_PROT, 0x586A) != POWER_SUCCESS)
+        goto error;
 
-    if (result == 1) {
-        con_str("POWER", "PRESSED");
-        power_reset();
-    }
+    if (rtc_write(MT6357_RTC_PROT, 0x9136) != POWER_SUCCESS)
+        goto error;
+
+    /* Disable automatic two-second reboot. */
+    if (pwrap_read(MT6357_RTC_AL_SEC, &value) != POWER_SUCCESS)
+        goto error;
+
+    value &= ~(RTC_AL_SEC_2SEC_EN | RTC_AL_SEC_AUTO_PDN);
+
+    if (rtc_write(MT6357_RTC_AL_SEC, value) != POWER_SUCCESS)
+        goto error;
+
+    /*
+     * Pull RTC PWRBB low.
+     * The stock MT6765 implementation conditionally adds CLR
+     * when an RTC alarm or SPAR condition is present.
+     *
+     * We do not yet have those boot-status checks in this shim.
+     */
+    value = RTC_BBPU_KEY | RTC_BBPU_PWREN;
+
+    if (rtc_write(MT6357_RTC_BBPU, value) != POWER_SUCCESS)
+        goto error;
+
+    /* Mask day-of-week alarm for low-power shutdown. */
+    if (rtc_write(MT6357_RTC_AL_MASK,
+                  RTC_AL_MASK_DOW) != POWER_SUCCESS)
+        goto error;
+
+    /* Reload RTC state. */
+    if (pwrap_read(MT6357_RTC_BBPU, &value) != POWER_SUCCESS)
+        goto error;
+
+    value |= RTC_BBPU_KEY | RTC_BBPU_RELOAD;
+
+    if (rtc_write(MT6357_RTC_BBPU, value) != POWER_SUCCESS)
+        goto error;
+
+    /*
+     * Final operation:
+     * Clear RG_PWRHOLD in MT6357 PPCCTL0.
+     */
+    if (pwrap_read(MT6357_PPCCTL0, &value) != POWER_SUCCESS)
+        goto error;
+
+    value &= ~PMIC_RG_PWRHOLD;
+
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    if (pwrap_write(MT6357_PPCCTL0, value) != POWER_SUCCESS)
+        goto error;
+
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    for (;;)
+        __asm__ volatile("wfi");
+
+error:
+    con_str("POWER", "Shutdown failed");
 }

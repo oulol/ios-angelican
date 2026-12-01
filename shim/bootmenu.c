@@ -122,7 +122,7 @@ static void select(bool android, bool xnu, int selected, struct payload *payload
     index++;
 
     if (selected == index) {
-        return;
+        power_off();
     }
 }
 
