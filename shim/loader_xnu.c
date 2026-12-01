@@ -38,8 +38,7 @@
  * This file does not parse Mach-O or resolve chained fixups.
  */
 
-#define PAGE_16K               0x4000ULL
-#define ONE_GIB                0x40000000ULL
+#define PAGE_SIZE               0x1000ULL
 
 struct boot_video {
     uint64_t v_baseAddr;
@@ -73,6 +72,8 @@ void xnu_error(const char *message, uint64_t value)
     con_hex("Value", value);
 
     wait_loop();
+
+    __builtin_unreachable();
 }
 
 
@@ -327,16 +328,16 @@ void loader_xnu_boot(uintptr_t dtb)
         xnu_error("ADT destination overlaps source data", adt_pa);
 
     if (add_overflow_u64(adt_pa, p->adt_size, &adt_end) ||
-        !align_up_checked(adt_end, PAGE_16K, &boot_args_pa))
+        !align_up_checked(adt_end, PAGE_SIZE, &boot_args_pa))
         xnu_error("boot_args address overflow", adt_pa);
 
-    if (!range_inside(boot_args_pa, PAGE_16K, managed_base, managed_end))
+    if (!range_inside(boot_args_pa, PAGE_SIZE, managed_base, managed_end))
         xnu_error("boot_args outside managed memory", boot_args_pa);
-    if (ranges_overlap(boot_args_pa, PAGE_16K, initrd_start, initrd_size) ||
-        ranges_overlap(boot_args_pa, PAGE_16K, dtb, layout.total_size))
+    if (ranges_overlap(boot_args_pa, PAGE_SIZE, initrd_start, initrd_size) ||
+        ranges_overlap(boot_args_pa, PAGE_SIZE, dtb, layout.total_size))
         xnu_error("boot_args overlaps source data", boot_args_pa);
 
-    if (add_overflow_u64(boot_args_pa, PAGE_16K, &top_of_kernel_data) ||
+    if (add_overflow_u64(boot_args_pa, PAGE_SIZE, &top_of_kernel_data) ||
         top_of_kernel_data > managed_end)
         xnu_error("topOfKernelData outside managed memory",
                   top_of_kernel_data);
@@ -402,7 +403,7 @@ void loader_xnu_boot(uintptr_t dtb)
 
     /* Allocate one zeroed 16-KiB boot-args area after the ADT. */
     args = (struct boot_args *)(uintptr_t)boot_args_pa;
-    zero_bytes(args, PAGE_16K);
+    zero_bytes(args, PAGE_SIZE);
 
     args->Revision = 2;
     args->Version = 2;
