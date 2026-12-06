@@ -368,6 +368,10 @@ def build_angelica_adt(hw, args):
         prop_phandle(ph),
         ("reg", u64(0x11240000, 0x10000)),
     ])
+    emmc = make_node("angelican-emmc", [
+        prop_phandle(ph),
+        ("reg", u64(0x11230000, 0x1000)),
+    ])
     product = []
     # Reuse D22AP /product only if the user's local Apple ADT is available.
     # This is userland compatibility metadata, not Angelica hardware data.
@@ -395,7 +399,7 @@ def build_angelica_adt(hw, args):
         ("#address-cells", u32(2)),
         ("#size-cells", u32(2)),
     ]
-    children = [chosen, defaults, cpus, arm_io, fbcon, buttons, sdcard] + pram + product
+    children = [chosen, defaults, cpus, arm_io, fbcon, buttons, sdcard, emmc] + pram + product
     return make_node("device-tree", root_props, children)
 
 
