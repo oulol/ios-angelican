@@ -1,6 +1,6 @@
 #!/bin/bash
-# Build the SWEET iOS root: one case-sensitive HFS+ image holding an iOS OS
-# root filesystem plus its cryptexes, for the userdata partition (rd=ufsroot0).
+# Build the ANGELICAN iOS root: one case-sensitive HFS+ image holding an iOS OS
+# root filesystem plus its cryptexes, for the root device.
 #
 #   mkiosroot.sh OS.dmg SYSTEMOS.dmg APPOS.dmg OUT.img [SIZE]     (SIZE default 16G)
 #
@@ -10,8 +10,7 @@
 # /System/Cryptexes/{OS,App} link to; here they live inside the one volume.
 # Owners, modes, symlinks and hard links are preserved (rsync -aH as root).
 #
-# The volume is journaled (XNU replays the journal after a panic; Linux only
-# mounts it read-write with -o force and leaves the journal empty). SWEET
+# The volume is NON journaled HFS+. ANGELICAN
 # additions: /System/Library/Caches/com.apple.dyld hard-links the SystemOS
 # cryptex shared cache (ignition_level=1 looks there), and
 # /private/var/keybags/systembag.kb is the plain-plist system keybag that
@@ -63,6 +62,7 @@ trap cleanup EXIT
 apfs_mount() {
 	ln -s "$1" "$work/$2.dmg"
 	mkdir "$work/$2"
+	echo "mounting $2.dmg"
 	# As root: a user's FUSE mount is unreadable to the root rsync below.
 	sudo "$(command -v apfs-fuse)" "$work/$2.dmg" "$work/$2"
 	mounts+=("$work/$2")
@@ -72,7 +72,7 @@ apfs_mount "$sysos" sysos
 apfs_mount "$appos" appos
 
 truncate -s "$size" "$out"
-mkfs.hfsplus -s -J -v iOSRoot "$out"
+mkfs.hfsplus -s -v iOSRoot "$out"
 mkdir "$work/root"
 sudo mount -t hfsplus -o loop,force "$out" "$work/root"
 mounts=("$work/root" "${mounts[@]}")
@@ -80,7 +80,7 @@ mounts=("$work/root" "${mounts[@]}")
 copy() {
 	echo "copying $1 -> ${2#"$work/root"}"
 	sudo mkdir -p "$2"
-	sudo rsync -aH --numeric-ids "$1/" "$2/"
+	sudo rsync -aH --numeric-ids --info=progress2 "$1/" "$2/"
 }
 copy "$work/os/root" "$work/root"
 copy "$work/sysos/root" "$work/root/private/preboot/Cryptexes/OS"
