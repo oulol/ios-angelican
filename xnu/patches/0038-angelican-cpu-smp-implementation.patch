@@ -100,7 +100,7 @@ index 1a831a0..1e66fce 100644
 +
 +	uint64_t raw = 0;
 +	for (size_t i = 0; i < data->getLength(); i++) {
-+		raw = (raw << 8) | bytes[i];
++		raw |= ((uint64_t)bytes[i]) << (i * 8);
 +	}
 +	if (raw > UINT32_MAX) {
 +		return false;
