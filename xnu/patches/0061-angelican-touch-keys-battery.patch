@@ -84,10 +84,10 @@ index 0000000..d9816df
 +#endif /* _BSD_DEV_ANGELICAN_BATTERY_H_ */
 diff --git a/bsd/dev/angelican_keys.c b/bsd/dev/angelican_keys.c
 new file mode 100644
-index 0000000..8968b2d
+index 0000000..31aff74
 --- /dev/null
 +++ b/bsd/dev/angelican_keys.c
-@@ -0,0 +1,676 @@
+@@ -0,0 +1,675 @@
 +
 +/*
 + * ANGELICAN MT6765 keypad bridge.
@@ -138,7 +138,6 @@ index 0000000..8968b2d
 +
 +#include <stdint.h>
 +#include <stdbool.h>
-+#include <limits.h>
 +
 +/* --------------------------------------------------------- */
 +/* KPD                                                        */
@@ -403,7 +402,7 @@ index 0000000..8968b2d
 +    while (*p >= '0' && *p <= '9') {
 +        unsigned digit = (unsigned)(*p - '0');
 +
-+        if (value > (UINT_MAX - digit) / 10u) {
++        if (value > (0xFFFFFFFFu - digit) / 10u) {
 +            return false;
 +        }
 +
