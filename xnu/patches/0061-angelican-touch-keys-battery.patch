@@ -1,0 +1,1492 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index b133ca2..9bb33dc 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -106,6 +106,9 @@ bsd/dev/random/randomdev.c		standard
+ bsd/dev/memdev.c			standard
+ bsd/dev/angelican_emmc.c	standard
+ bsd/dev/angelican_sdcard.c	standard
++bsd/dev/angelican_touch.c            standard
++bsd/dev/angelican_keys.c             standard
++bsd/dev/angelican_battery.c          standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/angelican_battery.c b/bsd/dev/angelican_battery.c
+new file mode 100644
+index 0000000..ec5bdc6
+--- /dev/null
++++ b/bsd/dev/angelican_battery.c
+@@ -0,0 +1,28 @@
++/*
++ * ANGELICAN MT6357 battery-backend placeholder.
++ *
++ * The MT6765 device tree identifies mediatek,mt6357_gauge and MT6357 AUXADC.
++ * The board also has a charger on I2C5 at 0x6B (the DTS contains BQ2560x and
++ * CX7601 compatible/property sets). The port does not yet have an XNU MT6357
++ * PWRAP/fuel-gauge driver or an I2C5 controller/client driver.
++ *
++ * Fail closed until those hardware paths are implemented. Returning guessed
++ * ADC values would make powerd display a fake battery level or charging state.
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include "angelican_battery.h"
++
++int
++angelican_mt6357_read_battery(struct angelican_battery_sample *sample)
++{
++	if (sample == NULL) {
++		return EINVAL;
++	}
++	bzero(sample, sizeof(*sample));
++	return ENOTSUP;
++}
++#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
+diff --git a/bsd/dev/angelican_battery.h b/bsd/dev/angelican_battery.h
+new file mode 100644
+index 0000000..d9816df
+--- /dev/null
++++ b/bsd/dev/angelican_battery.h
+@@ -0,0 +1,30 @@
++#ifndef _BSD_DEV_ANGELICAN_BATTERY_H_
++#define _BSD_DEV_ANGELICAN_BATTERY_H_
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct angelican_battery_sample {
++	uint32_t percent;              /* 0..100 */
++	uint32_t voltage_mv;            /* battery voltage */
++	int32_t current_ma;             /* positive = charging, negative = discharging */
++	int32_t temperature_centi_c;    /* centi-degrees C */
++	uint32_t cycle_count;
++	uint8_t external_connected;
++	uint8_t external_charge_capable;
++	uint8_t charging;
++	uint8_t fully_charged;
++	uint8_t current_valid;
++	uint8_t temperature_valid;
++};
++
++/* 0 = complete validated sample; ENOTSUP/other errno = no sample. */
++int angelican_mt6357_read_battery(struct angelican_battery_sample *sample);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _BSD_DEV_ANGELICAN_BATTERY_H_ */
+diff --git a/bsd/dev/angelican_keys.c b/bsd/dev/angelican_keys.c
+new file mode 100644
+index 0000000..8968b2d
+--- /dev/null
++++ b/bsd/dev/angelican_keys.c
+@@ -0,0 +1,676 @@
++
++/*
++ * ANGELICAN MT6765 keypad bridge.
++ *
++ * KPD:
++ *   Base:       0x10010000
++ *   KP_MEM1:    0x0004
++ *   5 x 16-bit KP_MEM registers, 4-byte stride.
++ *   Active-low: zero means pressed.
++ *
++ * Physical button mapping, copied from the Angelican shim:
++ *   Volume Up:   KP_MEM1 & 0x0201
++ *   Volume Down: KP_MEM1 & 0x0402
++ *
++ *   A button is pressed when ANY bit in its mask is zero.
++ *
++ * PMIC:
++ *   PWRAP base:  0x1000D000
++ *   WACS2_CMD:   0x0C20
++ *   WACS2_RDATA: 0x0C24
++ *   WACS2_VLDCLR:0x0C28
++ *
++ *   MT6357 TOPSTATUS: 0x0024, bit 1, active-low power key.
++ *
++ * Optional custom matrix mapping:
++ *   angelicankpd=1 angelicankpdmap=12:3
++ *
++ * Mapping syntax:
++ *   left  = matrix index 0..71
++ *   right = HID key 0=power, 1=volume-up,
++ *                         2=volume-down, 3=home
++ *
++ * The custom map is additive. It is not required for the three
++ * physical buttons above.
++ *
++ * This driver polls the controllers; it does not install IRQ 180.
++ */
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++#include <machine/machine_routines.h>
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <limits.h>
++
++/* --------------------------------------------------------- */
++/* KPD                                                        */
++/* --------------------------------------------------------- */
++
++#define ANGELICAN_KPD_PA          0x10010000u
++#define ANGELICAN_KPD_SIZE        0x1000u
++
++#define KP_MEM1                   0x0004u
++#define KP_DEBOUNCE               0x0018u
++#define KP_EN                     0x0024u
++
++#define ANGELICAN_KPD_KEYS        72
++#define ANGELICAN_KPD_MEMS        5
++
++#define KPD_VOLUME_UP_MASK        0x0201u
++#define KPD_VOLUME_DOWN_MASK      0x0402u
++
++/* --------------------------------------------------------- */
++/* MT6357 PWRAP                                                */
++/* --------------------------------------------------------- */
++
++#define ANGELICAN_PWRAP_PA        0x1000D000u
++#define ANGELICAN_PWRAP_SIZE      0x1000u
++
++#define PWRAP_WACS2_CMD           0x0C20u
++#define PWRAP_WACS2_RDATA         0x0C24u
++#define PWRAP_WACS2_VLDCLR        0x0C28u
++
++#define PWRAP_FSM_SHIFT           16u
++#define PWRAP_FSM_MASK            0x7u
++
++#define PWRAP_FSM_IDLE            0u
++#define PWRAP_FSM_WFVLDCLR        6u
++
++#define PWRAP_TIMEOUT             10000u
++
++#define MT6357_TOPSTATUS          0x0024u
++#define MT6357_POWER_KEY_MASK     0x0002u
++
++/* --------------------------------------------------------- */
++/* Polling / debounce                                          */
++/* --------------------------------------------------------- */
++
++#define ANGELICAN_KEYS_POLL_HZ    50
++#define ANGELICAN_KEYS_DEBOUNCE   2
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int hz;
++extern void angelican_hid_key(int key, int down);
++
++static vm_offset_t g_kpd;
++static vm_offset_t g_pwrap;
++
++static int8_t g_map[ANGELICAN_KPD_KEYS];
++
++/* One stable/candidate state per HID key. */
++static bool g_key_state[4];
++static bool g_candidate_state[4];
++static unsigned g_candidate_count[4];
++
++/* Last successfully sampled PMIC power-key state. */
++static bool g_pmic_pressed;
++static bool g_pmic_valid;
++
++static bool g_started;
++static int g_sleep_chan;
++
++/* --------------------------------------------------------- */
++/* MMIO helpers                                                */
++/* --------------------------------------------------------- */
++
++static inline uint16_t
++kpd_read16(unsigned offset)
++{
++    uint16_t value =
++        *(volatile uint16_t *)(g_kpd + offset);
++
++    __asm__ volatile("dmb oshld" ::: "memory");
++
++    return value;
++}
++
++/*
++ * The shim reads KP_MEM1 as a 32-bit value.
++ * Keep the same access width for its button masks.
++ */
++static inline uint32_t
++kpd_read32(unsigned offset)
++{
++    uint32_t value =
++        *(volatile uint32_t *)(g_kpd + offset);
++
++    __asm__ volatile("dmb oshld" ::: "memory");
++
++    return value;
++}
++
++static inline void
++kpd_write16(unsigned offset, uint16_t value)
++{
++    __asm__ volatile("dmb oshst" ::: "memory");
++
++    *(volatile uint16_t *)(g_kpd + offset) = value;
++
++    __asm__ volatile("dsb osh" ::: "memory");
++}
++
++static inline uint32_t
++pwrap_read32(unsigned offset)
++{
++    uint32_t value =
++        *(volatile uint32_t *)(g_pwrap + offset);
++
++    __asm__ volatile("dmb oshld" ::: "memory");
++
++    return value;
++}
++
++static inline void
++pwrap_write32(unsigned offset, uint32_t value)
++{
++    *(volatile uint32_t *)(g_pwrap + offset) = value;
++
++    __asm__ volatile("dsb osh" ::: "memory");
++}
++
++/* --------------------------------------------------------- */
++/* PWRAP                                                       */
++/* --------------------------------------------------------- */
++
++static unsigned
++pwrap_fsm_state(void)
++{
++    uint32_t value = pwrap_read32(PWRAP_WACS2_RDATA);
++
++    return (value >> PWRAP_FSM_SHIFT) & PWRAP_FSM_MASK;
++}
++
++/*
++ * Wait until WACS2 is idle.
++ *
++ * Recover from a previous read left in WFVLDCLR by clearing
++ * its valid-data indication before trying another transaction.
++ */
++static bool
++pwrap_wait_idle(void)
++{
++    for (unsigned i = 0; i < PWRAP_TIMEOUT; i++) {
++        unsigned state = pwrap_fsm_state();
++
++        if (state == PWRAP_FSM_IDLE) {
++            return true;
++        }
++
++        if (state == PWRAP_FSM_WFVLDCLR) {
++            pwrap_write32(PWRAP_WACS2_VLDCLR, 1);
++        }
++
++        __asm__ volatile("yield");
++    }
++
++    return false;
++}
++
++static bool
++pwrap_wait_valid(void)
++{
++    for (unsigned i = 0; i < PWRAP_TIMEOUT; i++) {
++        if (pwrap_fsm_state() == PWRAP_FSM_WFVLDCLR) {
++            return true;
++        }
++
++        __asm__ volatile("yield");
++    }
++
++    return false;
++}
++
++/*
++ * Read one 16-bit PMIC register through WACS2.
++ *
++ * The address is a byte address. WACS2_CMD stores the
++ * 16-bit register address in bits 31:16 as (address >> 1).
++ */
++static bool
++pwrap_read16(uint16_t address, uint16_t *result)
++{
++    uint32_t command;
++    uint32_t value;
++
++    if (!g_pwrap || !result) {
++        return false;
++    }
++
++    if (!pwrap_wait_idle()) {
++        return false;
++    }
++
++    command = ((uint32_t)(address >> 1) << 16);
++
++    pwrap_write32(PWRAP_WACS2_CMD, command);
++
++    if (!pwrap_wait_valid()) {
++        /*
++         * If the transaction actually reached WFVLDCLR
++         * at the timeout boundary, release it.
++         */
++        if (pwrap_fsm_state() == PWRAP_FSM_WFVLDCLR) {
++            pwrap_write32(PWRAP_WACS2_VLDCLR, 1);
++        }
++
++        return false;
++    }
++
++    value = pwrap_read32(PWRAP_WACS2_RDATA);
++    *result = (uint16_t)(value & 0xFFFFu);
++
++    pwrap_write32(PWRAP_WACS2_VLDCLR, 1);
++
++    return pwrap_wait_idle();
++}
++
++/*
++ * MT6357 TOPSTATUS bit 1:
++ *   0 = power key pressed
++ *   1 = power key released
++ */
++static bool
++pmic_read_power_key(bool *pressed)
++{
++    uint16_t status;
++
++    if (!pressed || !pwrap_read16(MT6357_TOPSTATUS, &status)) {
++        return false;
++    }
++
++    *pressed = (status & MT6357_POWER_KEY_MASK) == 0;
++
++    return true;
++}
++
++/* --------------------------------------------------------- */
++/* Optional matrix-map parser                                  */
++/* --------------------------------------------------------- */
++
++static void
++kpd_clear_map(void)
++{
++    for (unsigned i = 0; i < ANGELICAN_KPD_KEYS; i++) {
++        g_map[i] = -1;
++    }
++}
++
++static bool
++parse_uint(const char **cursor, unsigned *out)
++{
++    const char *p = *cursor;
++    unsigned value = 0;
++    bool any = false;
++
++    while (*p >= '0' && *p <= '9') {
++        unsigned digit = (unsigned)(*p - '0');
++
++        if (value > (UINT_MAX - digit) / 10u) {
++            return false;
++        }
++
++        value = value * 10u + digit;
++        any = true;
++        p++;
++    }
++
++    if (!any) {
++        return false;
++    }
++
++    *cursor = p;
++    *out = value;
++
++    return true;
++}
++
++/*
++ * No map is a valid configuration: the fixed shim-derived
++ * volume keys and PMIC power key still work.
++ */
++static bool
++kpd_parse_map(void)
++{
++    char text[160] = { 0 };
++    const char *p;
++    unsigned mapped = 0;
++
++    kpd_clear_map();
++
++    if (!PE_parse_boot_argn("angelicankpdmap", text, sizeof(text))) {
++        return true;
++    }
++
++    p = text;
++
++    while (*p) {
++        unsigned index;
++        unsigned key;
++
++        if (!parse_uint(&p, &index) || *p != ':') {
++            printf("ANGELICAN KEYS: malformed angelicankpdmap\n");
++            kpd_clear_map();
++            return false;
++        }
++
++        p++;
++
++        if (!parse_uint(&p, &key) ||
++            index >= ANGELICAN_KPD_KEYS ||
++            key > 3 ||
++            g_map[index] != -1) {
++            printf("ANGELICAN KEYS: invalid or duplicate map entry\n");
++            kpd_clear_map();
++            return false;
++        }
++
++        g_map[index] = (int8_t)key;
++        mapped++;
++
++        if (*p == '\0') {
++            break;
++        }
++
++        if (*p != ',') {
++            printf("ANGELICAN KEYS: invalid map separator\n");
++            kpd_clear_map();
++            return false;
++        }
++
++        p++;
++
++        if (*p == '\0') {
++            printf("ANGELICAN KEYS: trailing comma in map\n");
++            kpd_clear_map();
++            return false;
++        }
++    }
++
++    return mapped != 0;
++}
++
++/* --------------------------------------------------------- */
++/* Public event entry points                                   */
++/* --------------------------------------------------------- */
++
++void
++angelican_keys_report(int key, int down)
++{
++    if (key >= 0 && key <= 3) {
++        angelican_hid_key(key, down != 0);
++    }
++}
++
++void
++angelican_keys_pmic_power_event(int down)
++{
++    angelican_keys_report(0, down);
++}
++
++void
++angelican_keys_volume_up_event(int down)
++{
++    angelican_keys_report(1, down);
++}
++
++void
++angelican_keys_volume_down_event(int down)
++{
++    angelican_keys_report(2, down);
++}
++
++/* --------------------------------------------------------- */
++/* Hardware sampling                                           */
++/* --------------------------------------------------------- */
++
++/*
++ * Build one logical pressed state per HID key.
++ *
++ * Multiple matrix positions mapped to the same HID key are
++ * ORed together, so one position releasing cannot release
++ * a key while another mapped position remains pressed.
++ */
++static void
++kpd_collect_keys(bool raw[4])
++{
++    uint16_t mem[ANGELICAN_KPD_MEMS];
++    uint32_t shim_status;
++
++    for (unsigned key = 0; key < 4; key++) {
++        raw[key] = false;
++    }
++
++    if (g_kpd) {
++        /*
++         * Read the exact register used by the shim.
++         *
++         * The masks are unchanged:
++         *   Volume Up:   0x0201
++         *   Volume Down: 0x0402
++         *
++         * The shim's condition is (value & mask) != mask.
++         */
++        shim_status = kpd_read32(KP_MEM1);
++
++        raw[1] =
++            (shim_status & KPD_VOLUME_UP_MASK) !=
++            KPD_VOLUME_UP_MASK;
++
++        raw[2] =
++            (shim_status & KPD_VOLUME_DOWN_MASK) !=
++            KPD_VOLUME_DOWN_MASK;
++
++        /* Read the five 16-bit matrix registers. */
++        for (unsigned i = 0; i < ANGELICAN_KPD_MEMS; i++) {
++            mem[i] = kpd_read16(KP_MEM1 + i * 4);
++        }
++
++        /* Only eight bits of MEM5 belong to the 72-key matrix. */
++        mem[4] &= 0x00FFu;
++
++        /*
++         * Apply optional user-supplied matrix mappings.
++         * A zero bit means pressed.
++         */
++        for (unsigned i = 0; i < ANGELICAN_KPD_KEYS; i++) {
++            int key = g_map[i];
++
++            if (key < 0) {
++                continue;
++            }
++
++            unsigned reg = i / 16;
++            unsigned bit = i % 16;
++
++            if ((mem[reg] & (1u << bit)) == 0) {
++                raw[key] = true;
++            }
++        }
++    }
++
++    /*
++     * Preserve the last known PMIC state if a PWRAP read
++     * temporarily fails. Do not synthesize a release on error.
++     */
++    if (g_pwrap) {
++        bool pressed;
++
++        if (pmic_read_power_key(&pressed)) {
++            g_pmic_pressed = pressed;
++            g_pmic_valid = true;
++        }
++    }
++
++    if (g_pmic_valid && g_pmic_pressed) {
++        raw[0] = true;
++    }
++}
++
++/* --------------------------------------------------------- */
++/* Debouncing / HID delivery                                   */
++/* --------------------------------------------------------- */
++
++static void
++kpd_process_key(unsigned key, bool pressed)
++{
++    if (pressed == g_key_state[key]) {
++        g_candidate_state[key] = pressed;
++        g_candidate_count[key] = 0;
++        return;
++    }
++
++    if (pressed != g_candidate_state[key]) {
++        g_candidate_state[key] = pressed;
++        g_candidate_count[key] = 1;
++        return;
++    }
++
++    if (++g_candidate_count[key] < ANGELICAN_KEYS_DEBOUNCE) {
++        return;
++    }
++
++    g_key_state[key] = pressed;
++    g_candidate_count[key] = 0;
++
++    angelican_hid_key((int)key, pressed ? 1 : 0);
++
++    printf("ANGELICAN KEYS: HID %u %s\n",
++        key, pressed ? "down" : "up");
++}
++
++static void
++kpd_sample(void)
++{
++    bool raw[4];
++
++    kpd_collect_keys(raw);
++
++    for (unsigned key = 0; key < 4; key++) {
++        kpd_process_key(key, raw[key]);
++    }
++}
++
++/* --------------------------------------------------------- */
++/* Polling thread                                              */
++/* --------------------------------------------------------- */
++
++static void
++angelican_kpd_thread(__unused void *arg,
++                     __unused wait_result_t wr)
++{
++    bool initial[4];
++
++    g_kpd = ml_io_map(
++        ANGELICAN_KPD_PA,
++        ANGELICAN_KPD_SIZE
++    );
++
++    g_pwrap = ml_io_map(
++        ANGELICAN_PWRAP_PA,
++        ANGELICAN_PWRAP_SIZE
++    );
++
++    if (!g_kpd) {
++        printf("ANGELICAN KEYS: KPD MMIO map failed\n");
++    }
++
++    if (!g_pwrap) {
++        printf("ANGELICAN KEYS: PWRAP MMIO map failed; power key unavailable\n");
++    }
++
++    if (!g_kpd && !g_pwrap) {
++        return;
++    }
++
++    if (!kpd_parse_map()) {
++        printf("ANGELICAN KEYS: ignoring custom map; fixed buttons remain enabled\n");
++    }
++
++    if (g_kpd) {
++        /*
++         * Enable the keypad scanner and set hardware debounce.
++         * Do not change the matrix register contents.
++         */
++        kpd_write16(KP_DEBOUNCE, 20);
++        kpd_write16(KP_EN, 1);
++
++        delay(5000);
++    }
++
++    /*
++     * Establish initial state. Report a key already held when
++     * this driver starts instead of silently adopting it as
++     * the released baseline.
++     */
++    kpd_collect_keys(initial);
++
++    for (unsigned key = 0; key < 4; key++) {
++        g_key_state[key] = initial[key];
++        g_candidate_state[key] = initial[key];
++        g_candidate_count[key] = 0;
++
++        if (initial[key]) {
++            angelican_hid_key((int)key, 1);
++        }
++    }
++
++    printf("ANGELICAN KEYS: MT6765 polling active"
++           " (KPD=%s, PMIC=%s)\n",
++        g_kpd ? "yes" : "no",
++        g_pwrap ? "yes" : "no");
++
++    for (;;) {
++        kpd_sample();
++
++        (void)tsleep(
++            &g_sleep_chan,
++            PZERO,
++            "angelkpd",
++            hz >= ANGELICAN_KEYS_POLL_HZ
++                ? hz / ANGELICAN_KEYS_POLL_HZ
++                : 1
++        );
++    }
++}
++
++/* --------------------------------------------------------- */
++/* Startup                                                     */
++/* --------------------------------------------------------- */
++
++void
++angelican_keys_start(void)
++{
++    int enabled = 0;
++    thread_t thread;
++
++    if (!PE_parse_boot_argn(
++            "angelicankpd",
++            &enabled,
++            sizeof(enabled)) || !enabled) {
++        return;
++    }
++
++    if (!__sync_bool_compare_and_swap(&g_started, false, true)) {
++        return;
++    }
++
++    if (kernel_thread_start(
++            angelican_kpd_thread,
++            NULL,
++            &thread) == KERN_SUCCESS) {
++        thread_deallocate(thread);
++    } else {
++        g_started = false;
++        printf("ANGELICAN KEYS: failed to start KPD thread\n");
++    }
++}
++
++#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
+diff --git a/bsd/dev/angelican_keys.h b/bsd/dev/angelican_keys.h
+new file mode 100644
+index 0000000..3e339f8
+--- /dev/null
++++ b/bsd/dev/angelican_keys.h
+@@ -0,0 +1,20 @@
++#ifndef _BSD_DEV_ANGELICAN_KEYS_H_
++#define _BSD_DEV_ANGELICAN_KEYS_H_
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Start the optional MT6765 KPD matrix poller (enabled by angelicankpd=1). */
++void angelican_keys_start(void);
++
++/* Event bridge for PMIC/EINT code. key: 0 power, 1 volume up, 2 volume down, 3 home. */
++void angelican_keys_report(int key, int down);
++void angelican_keys_pmic_power_event(int down);
++void angelican_keys_volume_up_event(int down);
++void angelican_keys_volume_down_event(int down);
++
++#ifdef __cplusplus
++}
++#endif
++#endif /* _BSD_DEV_ANGELICAN_KEYS_H_ */
+diff --git a/bsd/dev/angelican_touch.c b/bsd/dev/angelican_touch.c
+new file mode 100644
+index 0000000..9b3dd4c
+--- /dev/null
++++ b/bsd/dev/angelican_touch.c
+@@ -0,0 +1,331 @@
++/*
++ * ANGELICAN FocalTech FT8006S touchscreen.
++ *
++ * Based on the Redmi 9C MT6765 vendor driver:
++ *   SPI3, mode 0, 8 bits, 9.6 MHz, CS0
++ *   reset GPIO 174, IRQ GPIO 0
++ *   720 x 1600, 10 contacts
++ *
++ * This file implements FocalTech SPI framing, CRC validation and
++ * multitouch report decoding. The SPI3 controller itself must be
++ * initialized by the platform transport.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <stdint.h>
++#include <stdbool.h>
++#include <string.h>
++
++#include "angelican_touch.h"
++
++extern void angelican_hid_touch(int finger, int down, int x, int y);
++
++/* FocalTech SPI protocol. */
++#define FTS_CMD_READ_TOUCH          0x01u
++#define FTS_SPI_READ                0xa0u
++#define FTS_SPI_DUMMY               3u
++#define FTS_SPI_HEADER              4u
++
++/*
++ * Linux:
++ *   FTS_TOUCH_DATA_LEN   = 10 * 6 + 3 = 63
++ *   FTS_GESTURE_DATA_LEN = 6 * 4 + 4  = 28
++ *   pnt_buf_size         = 91
++ *
++ * The point buffer includes its initial command byte.
++ */
++#define FTS_ONE_TCH_LEN             6u
++#define FTS_TOUCH_DATA_LEN          63u
++#define FTS_GESTURE_DATA_LEN        28u
++#define FTS_POINT_BUF_SIZE          (FTS_TOUCH_DATA_LEN + FTS_GESTURE_DATA_LEN)
++#define FTS_SPI_DATA_OFFSET         (FTS_SPI_HEADER + FTS_SPI_DUMMY)
++#define FTS_SPI_DATA_SIZE           (FTS_POINT_BUF_SIZE - 1u)
++#define FTS_SPI_FRAME_SIZE          (FTS_SPI_DATA_OFFSET + FTS_SPI_DATA_SIZE + 2u)
++
++#define FTS_STATUS_MASK             0xf0u
++#define FTS_STATUS_READY            0x90u
++
++#define FTS_POINT_COUNT_POS         2u
++#define FTS_EVENT_POS               3u
++#define FTS_X_H_POS                 3u
++#define FTS_X_L_POS                 4u
++#define FTS_Y_H_POS                 5u
++#define FTS_Y_L_POS                 6u
++#define FTS_ID_POS                  5u
++
++#define FTS_EVENT_DOWN              0u
++#define FTS_EVENT_UP                1u
++#define FTS_EVENT_CONTACT           2u
++#define FTS_MAX_ID                  10u
++
++#define FTS_SPI_STATUS_ERROR_MASK   0xa0u
++#define FTS_CRC_POLY                0x8408u
++
++static bool g_touch_down[ANGELICAN_TOUCH_MAX_FINGERS];
++static uint16_t g_touch_x[ANGELICAN_TOUCH_MAX_FINGERS];
++static uint16_t g_touch_y[ANGELICAN_TOUCH_MAX_FINGERS];
++
++/*
++ * Construct the TX side of the vendor's complete read transaction.
++ *
++ * The matching RX buffer must be FTS_SPI_FRAME_SIZE bytes.
++ */
++int
++angelican_touch_build_read_tx(uint8_t *tx, size_t capacity)
++{
++	if (tx == NULL || capacity < FTS_SPI_FRAME_SIZE) {
++		return EINVAL;
++	}
++
++	memset(tx, 0, FTS_SPI_FRAME_SIZE);
++
++	tx[0] = FTS_CMD_READ_TOUCH;
++	tx[1] = FTS_SPI_READ;
++	tx[2] = 0;
++	tx[3] = FTS_SPI_DATA_SIZE;
++
++	return 0;
++}
++
++/* FocalTech CRC-Kermit, initial value 0xffff. */
++static uint16_t
++fts_crc16(const uint8_t *data, size_t length)
++{
++	uint16_t crc = 0xffffu;
++
++	for (size_t i = 0; i < length; i++) {
++		crc ^= data[i];
++
++		for (unsigned bit = 0; bit < 8; bit++) {
++			if (crc & 1u) {
++				crc = (crc >> 1) ^ FTS_CRC_POLY;
++			} else {
++				crc >>= 1;
++			}
++		}
++	}
++
++	return crc;
++}
++
++void
++angelican_touch_release_all(void)
++{
++	for (int finger = 0;
++	     finger < ANGELICAN_TOUCH_MAX_FINGERS;
++	     finger++) {
++		if (!g_touch_down[finger]) {
++			continue;
++		}
++
++		angelican_hid_touch(
++		    finger, 0,
++		    g_touch_x[finger],
++		    g_touch_y[finger]);
++
++		g_touch_down[finger] = false;
++	}
++}
++
++/*
++ * Decode the vendor's point_buf.
++ *
++ * Layout:
++ *   [0]       command
++ *   [1]       controller status
++ *   [2]       active-contact count
++ *   [3..62]   ten six-byte contact slots
++ *   [63..90]  gesture data
++ */
++int
++angelican_touch_feed_report(const uint8_t *report, size_t length)
++{
++	bool seen[ANGELICAN_TOUCH_MAX_FINGERS] = { false };
++	bool next_down[ANGELICAN_TOUCH_MAX_FINGERS] = { false };
++	uint16_t next_x[ANGELICAN_TOUCH_MAX_FINGERS] = { 0 };
++	uint16_t next_y[ANGELICAN_TOUCH_MAX_FINGERS] = { 0 };
++
++	unsigned point_count;
++	unsigned records = 0;
++
++	if (report == NULL || length < FTS_TOUCH_DATA_LEN) {
++		return EINVAL;
++	}
++
++	if (report[0] != FTS_CMD_READ_TOUCH ||
++	    (report[1] & FTS_STATUS_MASK) != FTS_STATUS_READY) {
++		return EPROTO;
++	}
++
++	point_count = report[FTS_POINT_COUNT_POS] & 0x0fu;
++
++	if (point_count > ANGELICAN_TOUCH_MAX_FINGERS) {
++		return EPROTO;
++	}
++
++	for (unsigned slot = 0;
++	     slot < ANGELICAN_TOUCH_MAX_FINGERS;
++	     slot++) {
++		const unsigned base = slot * FTS_ONE_TCH_LEN;
++
++		const unsigned raw_id =
++		    (report[FTS_ID_POS + base] >> 4) & 0x0fu;
++
++		const unsigned event =
++		    (report[FTS_EVENT_POS + base] >> 6) & 0x03u;
++
++		unsigned x;
++		unsigned y;
++
++		/*
++		 * The vendor parser uses FTS_MAX_ID == 0x0A.
++		 * IDs 10-15 terminate the serialized slot list.
++		 */
++		if (raw_id >= FTS_MAX_ID) {
++			break;
++		}
++
++		if (event > FTS_EVENT_CONTACT || seen[raw_id]) {
++			return EPROTO;
++		}
++
++		/* Linux rejects DOWN/CONTACT events with point_num == 0. */
++		if (point_count == 0 && event != FTS_EVENT_UP) {
++			return EPROTO;
++		}
++
++		seen[raw_id] = true;
++		records++;
++
++		x = ((unsigned)(report[FTS_X_H_POS + base] & 0x0fu) << 8) |
++		    report[FTS_X_L_POS + base];
++
++		y = ((unsigned)(report[FTS_Y_H_POS + base] & 0x0fu) << 8) |
++		    report[FTS_Y_L_POS + base];
++
++		/*
++		 * Match the vendor display-coords range:
++		 * X = 0..720, Y = 0..1600.
++		 */
++		if (x > ANGELICAN_TOUCH_WIDTH) {
++			x = ANGELICAN_TOUCH_WIDTH;
++		}
++
++		if (y > ANGELICAN_TOUCH_HEIGHT) {
++			y = ANGELICAN_TOUCH_HEIGHT;
++		}
++
++		next_down[raw_id] = (event != FTS_EVENT_UP);
++		next_x[raw_id] = (uint16_t)x;
++		next_y[raw_id] = (uint16_t)y;
++	}
++
++	/*
++	 * An empty zero-contact frame means all contacts have disappeared.
++	 * UP records are handled normally below.
++	 */
++	if (point_count == 0 && records == 0) {
++		angelican_touch_release_all();
++		return 0;
++	}
++
++	if (point_count != 0 && records == 0) {
++		return EPROTO;
++	}
++
++	/*
++	 * Apply the complete frame only after validating every slot.
++	 * IDs are controller finger IDs, not slot indices.
++	 */
++	for (int finger = 0;
++	     finger < ANGELICAN_TOUCH_MAX_FINGERS;
++	     finger++) {
++		if (seen[finger]) {
++			if (next_down[finger]) {
++				angelican_hid_touch(
++				    finger, 1,
++				    next_x[finger],
++				    next_y[finger]);
++
++				g_touch_down[finger] = true;
++				g_touch_x[finger] = next_x[finger];
++				g_touch_y[finger] = next_y[finger];
++			} else {
++				if (g_touch_down[finger]) {
++					angelican_hid_touch(
++					    finger, 0,
++					    next_x[finger],
++					    next_y[finger]);
++				}
++
++				g_touch_down[finger] = false;
++				g_touch_x[finger] = next_x[finger];
++				g_touch_y[finger] = next_y[finger];
++			}
++		} else if (g_touch_down[finger]) {
++			/* Controller omitted a previously active contact. */
++			angelican_hid_touch(
++			    finger, 0,
++			    g_touch_x[finger],
++			    g_touch_y[finger]);
++
++			g_touch_down[finger] = false;
++		}
++	}
++
++	return 0;
++}
++
++/*
++ * Feed the raw RX bytes from one complete FocalTech SPI read transaction.
++ *
++ * The caller must perform a single full-duplex FTS_SPI_FRAME_SIZE-byte
++ * transfer with chip select held for the entire transaction.
++ */
++int
++angelican_touch_feed_spi_response(const uint8_t *rx, size_t length)
++{
++	uint8_t point_buf[FTS_POINT_BUF_SIZE];
++	uint16_t calculated_crc;
++	uint16_t received_crc;
++
++	if (rx == NULL || length < FTS_SPI_FRAME_SIZE) {
++		return EINVAL;
++	}
++
++	/* SPI controller response status, not the touch point_buf status. */
++	if (rx[3] & FTS_SPI_STATUS_ERROR_MASK) {
++		return EIO;
++	}
++
++	calculated_crc = fts_crc16(
++	    rx + FTS_SPI_DATA_OFFSET,
++	    FTS_SPI_DATA_SIZE);
++
++	/* FocalTech transmits its CRC low byte first. */
++	received_crc =
++	    (uint16_t)rx[FTS_SPI_DATA_OFFSET + FTS_SPI_DATA_SIZE] |
++	    ((uint16_t)rx[FTS_SPI_DATA_OFFSET + FTS_SPI_DATA_SIZE + 1] << 8);
++
++	if (calculated_crc != received_crc) {
++		return EILSEQ;
++	}
++
++	point_buf[0] = FTS_CMD_READ_TOUCH;
++
++	memcpy(
++	    point_buf + 1,
++	    rx + FTS_SPI_DATA_OFFSET,
++	    FTS_SPI_DATA_SIZE);
++
++	return angelican_touch_feed_report(
++	    point_buf,
++	    sizeof(point_buf));
++}
++
++#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
+\ No newline at end of file
+diff --git a/bsd/dev/angelican_touch.h b/bsd/dev/angelican_touch.h
+new file mode 100644
+index 0000000..75cef2b
+--- /dev/null
++++ b/bsd/dev/angelican_touch.h
+@@ -0,0 +1,32 @@
++/*
++ * Angelican FT8006S touch-report decoder.
++ *
++ * The SPI3 transport must pass the 63-byte FocalTech report payload (not the
++ * 6-byte SPI header / 3 dummy bytes) to angelican_touch_feed_report().
++ */
++#ifndef _BSD_DEV_ANGELICAN_TOUCH_H_
++#define _BSD_DEV_ANGELICAN_TOUCH_H_
++
++#include <sys/types.h>
++#include <stdint.h>
++
++#define ANGELICAN_TOUCH_WIDTH          720
++#define ANGELICAN_TOUCH_HEIGHT         1600
++#define ANGELICAN_TOUCH_MAX_FINGERS    10
++#define ANGELICAN_FTS_REPORT_SIZE      (3 + ANGELICAN_TOUCH_MAX_FINGERS * 6)
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Returns 0 on a valid report, errno-style error otherwise. */
++int angelican_touch_build_read_tx(uint8_t *tx, size_t capacity);
++int angelican_touch_feed_spi_response(const uint8_t *rx, size_t length);
++int angelican_touch_feed_report(const uint8_t *report, size_t length);
++void angelican_touch_release_all(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _BSD_DEV_ANGELICAN_TOUCH_H_ */
+diff --git a/iokit/Kernel/arm/AngelicanBattery.cpp b/iokit/Kernel/arm/AngelicanBattery.cpp
+new file mode 100644
+index 0000000..3f5e1cf
+--- /dev/null
++++ b/iokit/Kernel/arm/AngelicanBattery.cpp
+@@ -0,0 +1,302 @@
++/*
++ * Built-in Angelican battery source for powerd / IOPMPowerSource.
++ *
++ * The source is registered with a clearly marked fallback until the MT6357
++ * PWRAP fuel-gauge backend is implemented. angelicanbattery=1 enables 30 s
++ * polling of angelican_mt6357_read_battery(); at present that backend returns
++ * ENOTSUP rather than inventing PMIC readings.
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
++#include <device/device_types.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/pwr_mgt/IOPMPowerSource.h>
++#include <libkern/c++/OSCollectionIterator.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSSymbol.h>
++#include <pexpert/pexpert.h>
++#include "../../../bsd/dev/angelican_battery.h"
++
++#define ANGELICAN_BATTERY_DESIGN_CAPACITY_MAH 5000u
++
++class AngelicanBattery : public IOPMPowerSource {
++	OSDeclareDefaultStructors(AngelicanBattery);
++public:
++	bool init(OSDictionary *dictionary = NULL) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++private:
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fTimerAdded;
++	bool fRunning;
++	int fLastValid;
++
++	void putNumber(const char *key, uint32_t value);
++	void putBool(const char *key, bool value);
++	void publishFallback(void);
++	void publishSample(const angelican_battery_sample *sample);
++	void poll(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(AngelicanBattery, IOPMPowerSource);
++
++bool
++AngelicanBattery::init(OSDictionary *dictionary)
++{
++	if (!IOPMPowerSource::init()) {
++		return false;
++	}
++	fLoop = NULL;
++	fTimer = NULL;
++	fTimerAdded = false;
++	fRunning = false;
++	fLastValid = -1;
++	if (dictionary != NULL) {
++		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
++		if (it == NULL) {
++			return false;
++		}
++		OSObject *object;
++		bool ok = true;
++		while ((object = it->getNextObject()) != NULL) {
++			const OSSymbol *key = OSDynamicCast(OSSymbol, object);
++			if (key == NULL || !setProperty(key, dictionary->getObject(key))) {
++				ok = false;
++				break;
++			}
++		}
++		it->release();
++		if (!ok) {
++			return false;
++		}
++	}
++	return true;
++}
++
++void
++AngelicanBattery::putNumber(const char *key, uint32_t value)
++{
++	const OSSymbol *symbol = OSSymbol::withCString(key);
++	OSNumber *number = OSNumber::withNumber(value, 32);
++	if (symbol != NULL && number != NULL) {
++		setPSProperty(symbol, number);
++	}
++	OSSafeReleaseNULL(number);
++	OSSafeReleaseNULL(symbol);
++}
++
++void
++AngelicanBattery::putBool(const char *key, bool value)
++{
++	const OSSymbol *symbol = OSSymbol::withCString(key);
++	if (symbol != NULL) {
++		setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
++		symbol->release();
++	}
++}
++
++void
++AngelicanBattery::publishFallback(void)
++{
++	/* These are placeholders only; validity properties explicitly say so. */
++	const uint32_t capacity = ANGELICAN_BATTERY_DESIGN_CAPACITY_MAH;
++	setBatteryInstalled(true);
++	setCurrentCapacity(capacity);
++	setMaxCapacity(capacity);
++	setExternalConnected(false);
++	setExternalChargeCapable(false);
++	setIsCharging(false);
++	setAtWarnLevel(false);
++	setAtCriticalLevel(false);
++	setVoltage(4200);
++	setAmperage(0);
++	setTimeRemaining(-1);
++	setCycleCount(0);
++	putBool("FullyCharged", false);
++	putBool("AppleRawExternalConnected", false);
++	putNumber("AppleRawCurrentCapacity", capacity);
++	putNumber("AppleRawMaxCapacity", capacity);
++	putNumber("InstantAmperage", 0);
++	putNumber("DesignCapacity", capacity);
++	putNumber("AngelicanBatteryPercent", 100);
++	removeProperty("Temperature");
++	putBool("AngelicanBatterySampleValid", false);
++	putBool("AngelicanBatteryFallback", true);
++	putBool("AngelicanBatterySOCIsEstimated", true);
++	putBool("AngelicanBatteryTemperatureValid", false);
++	putBool("AngelicanBatteryCurrentValid", false);
++
++	OSDictionary *legacy = OSDictionary::withCapacity(6);
++	if (legacy != NULL) {
++		const char *keys[] = { kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
++		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
++		    kIOBatteryFlagsKey };
++		const uint32_t values[] = { capacity, capacity, 4200, 0, 0, (uint32_t)kIOBatteryInstalled };
++		for (unsigned i = 0; i < 6; i++) {
++			OSNumber *number = OSNumber::withNumber(values[i], 32);
++			if (number != NULL) {
++				legacy->setObject(keys[i], number);
++				number->release();
++			}
++		}
++		setLegacyIOBatteryInfo(legacy);
++		legacy->release();
++	}
++	updateStatus();
++	if (fLastValid != 0) {
++		IOLog("ANGELICAN BATTERY: fallback source registered; MT6357 sampling unavailable\n");
++		fLastValid = 0;
++	}
++}
++
++void
++AngelicanBattery::publishSample(const angelican_battery_sample *sample)
++{
++	const uint32_t design = ANGELICAN_BATTERY_DESIGN_CAPACITY_MAH;
++	const uint32_t charge = (design * sample->percent + 50u) / 100u;
++	uint32_t flags = kIOBatteryInstalled;
++	if (sample->external_connected) flags |= kIOBatteryChargerConnect;
++	if (sample->charging) flags |= kIOBatteryCharge;
++
++	setBatteryInstalled(true);
++	setCurrentCapacity(charge);
++	setMaxCapacity(design);
++	setExternalConnected(sample->external_connected != 0);
++	setExternalChargeCapable(sample->external_charge_capable != 0);
++	setIsCharging(sample->charging != 0);
++	setAtWarnLevel(false);
++	setAtCriticalLevel(false);
++	setVoltage(sample->voltage_mv);
++	setAmperage(sample->current_valid ? sample->current_ma : 0);
++	setTimeRemaining(-1);
++	setCycleCount((int)sample->cycle_count);
++
++	putBool("FullyCharged", sample->fully_charged != 0);
++	putNumber("DesignCapacity", design);
++	putNumber("AngelicanBatteryPercent", sample->percent);
++	putBool("AngelicanBatterySampleValid", true);
++	putBool("AngelicanBatteryFallback", false);
++	putBool("AngelicanBatterySOCIsEstimated", true);
++	putBool("AngelicanBatteryCurrentValid", sample->current_valid != 0);
++	putBool("AngelicanBatteryTemperatureValid", sample->temperature_valid != 0);
++	if (sample->temperature_valid && sample->temperature_centi_c >= 0) {
++		putNumber("Temperature", (uint32_t)sample->temperature_centi_c);
++	} else {
++		removeProperty("Temperature");
++	}
++
++	OSDictionary *legacy = OSDictionary::withCapacity(6);
++	if (legacy != NULL) {
++		const char *keys[] = { kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
++		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
++		    kIOBatteryFlagsKey };
++		const uint32_t values[] = { charge, design, sample->voltage_mv,
++		    (uint32_t)(sample->current_valid ? sample->current_ma : 0), sample->cycle_count, flags };
++		for (unsigned i = 0; i < 6; i++) {
++			OSNumber *number = OSNumber::withNumber(values[i], 32);
++			if (number != NULL) {
++				legacy->setObject(keys[i], number);
++				number->release();
++			}
++		}
++		setLegacyIOBatteryInfo(legacy);
++		legacy->release();
++	}
++	updateStatus();
++	if (fLastValid != 1) {
++		IOLog("ANGELICAN BATTERY: MT6357 sample path is returning data\n");
++		fLastValid = 1;
++	}
++}
++
++void
++AngelicanBattery::poll(void)
++{
++	angelican_battery_sample sample;
++	bzero(&sample, sizeof(sample));
++	if (angelican_mt6357_read_battery(&sample) == 0 && sample.percent <= 100 &&
++	    sample.voltage_mv >= 2800 && sample.voltage_mv <= 4600 &&
++	    (!sample.temperature_valid ||
++	    (sample.temperature_centi_c >= 0 && sample.temperature_centi_c <= 8000))) {
++		publishSample(&sample);
++	} else {
++		publishFallback();
++	}
++}
++
++void
++AngelicanBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	AngelicanBattery *self = OSDynamicCast(AngelicanBattery, owner);
++	if (self != NULL && self->fRunning) {
++		self->poll();
++		sender->setTimeoutMS(30000);
++	}
++}
++
++bool
++AngelicanBattery::start(IOService *provider)
++{
++	if (!IOPMPowerSource::start(provider)) {
++		return false;
++	}
++	/* Publish a conservative, explicitly invalid source before powerd matches. */
++	poll();
++	int enable = 0;
++	(void)PE_parse_boot_argn("angelicanbattery", &enable, sizeof(enable));
++	if (enable == 1) {
++		fLoop = IOWorkLoop::workLoop();
++		fTimer = IOTimerEventSource::timerEventSource(this, &AngelicanBattery::timerFired);
++		if (fLoop != NULL && fTimer != NULL &&
++		    fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++			fTimerAdded = true;
++			fRunning = true;
++			fTimer->setTimeoutMS(30000);
++		} else {
++			IOLog("ANGELICAN BATTERY: polling timer unavailable\n");
++		}
++	}
++	registerService();
++	return true;
++}
++
++IOReturn
++AngelicanBattery::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	AngelicanBattery *self = OSDynamicCast(AngelicanBattery, owner);
++	if (self == NULL) {
++		return kIOReturnBadArgument;
++	}
++	self->fRunning = false;
++	self->fTimer->cancelTimeout();
++	self->fTimer->disable();
++	return kIOReturnSuccess;
++}
++
++void
++AngelicanBattery::stop(IOService *provider)
++{
++	if (fLoop != NULL && fTimerAdded) {
++		(void)fLoop->runAction(&AngelicanBattery::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++		fTimerAdded = false;
++	}
++	IOPMPowerSource::stop(provider);
++}
++
++void
++AngelicanBattery::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOPMPowerSource::free();
++}
++
++#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 5c2eff7..246d447 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -77,6 +77,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = AngelicanHIDTouch;"
+     "   },"
++    "   {"
++    "     'IOClass'         = AngelicanBattery;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AngelicanBattery;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
