@@ -770,10 +770,10 @@ index 858328e..c5ef16e 100644
  
 diff --git a/bsd/dev/angelican_touch.c b/bsd/dev/angelican_touch.c
 new file mode 100644
-index 0000000..6361a34
+index 0000000..883f88d
 --- /dev/null
 +++ b/bsd/dev/angelican_touch.c
-@@ -0,0 +1,1042 @@
+@@ -0,0 +1,1046 @@
 +/*
 + * ANGELICAN — FocalTech FT8006S touchscreen driver
 + *
@@ -917,17 +917,21 @@ index 0000000..6361a34
 +/* -------------------------------------------------------------------------- */
 +/* MTK clock control                                                            */
 +
-+#define TOPCK_CLK_CFG_2      0x060u
-+#define TOPCK_CLK_CFG_UPDATE 0x004u
-+#define TOPCK_SPI_SEL_SHIFT  24u
-+#define TOPCK_SPI_SEL_MASK   (3u << TOPCK_SPI_SEL_SHIFT)
-+#define TOPCK_SPI_SEL_SYSPLL3_D2 (1u << TOPCK_SPI_SEL_SHIFT)
-+#define TOPCK_SPI_SEL_GATE (1u << 31)
-+#define TOPCK_UPDATE_SPI_SEL (1u << 11)
++#define TOPCK_CLK_CFG_2          0x060u
++#define TOPCK_CLK_CFG_2_SET      0x064u
++#define TOPCK_CLK_CFG_2_CLR      0x068u
++#define TOPCK_CLK_CFG_UPDATE     0x004u
 +
-+#define INFRA_IFR4_SET       0x0a4u
-+#define INFRA_IFR4_STATUS    0x0acu
-+#define INFRA_SPI3_GATE      (1u << 10)
++#define TOPCK_SPI_SEL_SHIFT      24u
++#define TOPCK_SPI_SEL_MASK       (3u << TOPCK_SPI_SEL_SHIFT)
++#define TOPCK_SPI_SEL_SYSPLL3_D2 (1u << TOPCK_SPI_SEL_SHIFT)
++#define TOPCK_SPI_SEL_GATE       (1u << 31)
++#define TOPCK_UPDATE_SPI_SEL     (1u << 11)
++
++#define INFRA_IFR4_SET           0x0a4u
++#define INFRA_IFR4_CLR           0x0a8u
++#define INFRA_IFR4_STATUS        0x0acu
++#define INFRA_SPI3_GATE          (1u << 10)
 +
 +/* -------------------------------------------------------------------------- */
 +/* FocalTech FT8006S protocol                                                   */
