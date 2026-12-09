@@ -770,10 +770,10 @@ index 858328e..c5ef16e 100644
  
 diff --git a/bsd/dev/angelican_touch.c b/bsd/dev/angelican_touch.c
 new file mode 100644
-index 0000000..883f88d
+index 0000000..4fce988
 --- /dev/null
 +++ b/bsd/dev/angelican_touch.c
-@@ -0,0 +1,1046 @@
+@@ -0,0 +1,1150 @@
 +/*
 + * ANGELICAN — FocalTech FT8006S touchscreen driver
 + *
@@ -874,6 +874,9 @@ index 0000000..883f88d
 +#define SPI_CFG2             0x028u
 +#define SPI_TX_SRC_HI        0x02cu
 +#define SPI_RX_DST_HI        0x030u
++#define SPI_TX_DATA             0x010u
++#define SPI_RX_DATA             0x014u
++#define SPI_MAX_FIFO_SIZE       32u
 +
 +#define SPI_CMD_ACT          (1u << 0)
 +#define SPI_CMD_RESUME       (1u << 1)
@@ -1223,8 +1226,6 @@ index 0000000..883f88d
 +    return true;
 +}
 +
-+/* One full-duplex MT6765 SPI DMA transaction.  The hardware's FIFO path is
-+ * limited to 32 bytes; all FocalTech reads are larger, so always use DMA. */
 +static int
 +ang_touch_spi_transfer(const uint8_t *tx, uint8_t *rx, unsigned length)
 +{
@@ -1237,53 +1238,150 @@ index 0000000..883f88d
 +        return EINVAL;
 +    }
 +
-+    memcpy(g_touch_dma_tx, tx, length);
-+    memset(g_touch_dma_rx, 0, length);
-+    
-+    tx_pa = ml_vtophys((vm_offset_t)g_touch_dma_tx);
-+    rx_pa = ml_vtophys((vm_offset_t)g_touch_dma_rx);
-+    if (tx_pa == 0 || rx_pa == 0 ||
-+        (uint64_t)tx_pa >= (1ull << 36) || (uint64_t)rx_pa >= (1ull << 36)) {
-+        printf("ANGELICAN TOUCH: invalid DMA addresses tx=%#llx rx=%#llx\n",
-+            (unsigned long long)tx_pa, (unsigned long long)rx_pa);
-+        return EFAULT;
-+    }
-+
-+    /* Clean TX and RX lines before DMA; invalidate RX again after DMA. */
-+    flush_dcache((vm_offset_t)g_touch_dma_tx, length, FALSE);
-+    flush_dcache((vm_offset_t)g_touch_dma_rx, length, FALSE);
-+
-+    __asm__ volatile("dsb sy" ::: "memory");
-+
-+    /* Equivalent of mtk_spi_set_cs(enable=true): leave paused state and reset. */
++    /*
++     * Start each transfer from a clean SPI state.
++     */
 +    cmd = ang_touch_read(g_touch.spi, SPI_CMD);
 +    cmd &= ~SPI_CMD_PAUSE_EN;
 +    ang_touch_write(g_touch.spi, SPI_CMD, cmd);
 +    ang_touch_spi_hw_reset();
 +
-+    /* Program MT6765's 36-bit DMA address extension and low address words. */
-+    ang_touch_write(g_touch.spi, SPI_TX_SRC, (uint32_t)tx_pa);
-+    ang_touch_write(g_touch.spi, SPI_RX_DST, (uint32_t)rx_pa);
-+    ang_touch_write(g_touch.spi, SPI_TX_SRC_HI, (uint32_t)((uint64_t)tx_pa >> 32));
-+    ang_touch_write(g_touch.spi, SPI_RX_DST_HI, (uint32_t)((uint64_t)rx_pa >> 32));
-+
-+    /* One packet; packet length is encoded as length - 1. */
++    /*
++     * Configure one packet.
++     */
 +    cfg1 = ang_touch_read(g_touch.spi, SPI_CFG1);
 +    cfg1 &= ~(SPI_CFG1_PACKET_LOOP_MASK | SPI_CFG1_PACKET_LEN_MASK);
 +    cfg1 |= ((length - 1u) << SPI_CFG1_PACKET_LEN_SHIFT);
 +    ang_touch_write(g_touch.spi, SPI_CFG1, cfg1);
 +
++    /*
++     * Configure mode 0, MSB first, CPU/FIFO mode initially.
++     */
 +    cmd = ang_touch_read(g_touch.spi, SPI_CMD);
 +    cmd &= ~(SPI_CMD_CPHA | SPI_CMD_CPOL | SPI_CMD_CS_POL |
 +        SPI_CMD_SAMPLE_SEL | SPI_CMD_DEASSERT | SPI_CMD_TX_ENDIAN |
 +        SPI_CMD_RX_ENDIAN | SPI_CMD_FINISH_IE | SPI_CMD_PAUSE_IE |
-+        SPI_CMD_ACT | SPI_CMD_RESUME);
-+    cmd |= SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_TX_DMA | SPI_CMD_RX_DMA;
++        SPI_CMD_ACT | SPI_CMD_RESUME | SPI_CMD_TX_DMA | SPI_CMD_RX_DMA);
++    cmd |= SPI_CMD_TXMSBF | SPI_CMD_RXMSBF;
 +    ang_touch_write(g_touch.spi, SPI_CMD, cmd);
 +
-+    /* Start. ACT is self-cleared by the controller when the programmed DMA
-+     * packet has completed; timeout recovery resets the SPI engine. */
++    /*
++     * Short transfers: use the 32-byte hardware FIFO.
++     *
++     * MediaTek's SPI driver uses FIFO for transfers <= 32 bytes
++     * and DMA for larger transfers.
++     */
++    if (length <= SPI_MAX_FIFO_SIZE) {
++        unsigned offset;
++
++        memset(rx, 0, length);
++
++        /*
++         * Fill TX FIFO in 32-bit words. The final partial word is
++         * zero-padded, as in the MediaTek Linux driver.
++         */
++        for (offset = 0; offset < length; offset += 4u) {
++            uint32_t word = 0;
++            unsigned count = length - offset;
++
++            if (count > 4u)
++                count = 4u;
++
++            memcpy(&word, tx + offset, count);
++            ang_touch_write(g_touch.spi, SPI_TX_DATA, word);
++        }
++
++        __asm__ volatile("dsb sy" ::: "memory");
++
++        ang_touch_write(g_touch.spi, SPI_CMD, cmd | SPI_CMD_ACT);
++
++        for (unsigned elapsed = 0; elapsed < 5000u; ++elapsed) {
++            if ((ang_touch_read(g_touch.spi, SPI_CMD) & SPI_CMD_ACT) == 0) {
++                complete = true;
++                break;
++            }
++            delay(1);
++        }
++
++        if (!complete) {
++            printf("ANGELICAN TOUCH: SPI FIFO timeout CMD=%#x STATUS0=%#x\n",
++                ang_touch_read(g_touch.spi, SPI_CMD),
++                ang_touch_read(g_touch.spi, SPI_STATUS0));
++
++            ang_touch_spi_hw_reset();
++
++            cmd = ang_touch_read(g_touch.spi, SPI_CMD);
++            cmd &= ~(SPI_CMD_ACT | SPI_CMD_RESUME);
++            cmd |= SPI_CMD_PAUSE_EN;
++            ang_touch_write(g_touch.spi, SPI_CMD, cmd);
++
++            return ETIMEDOUT;
++        }
++
++        __asm__ volatile("dsb sy" ::: "memory");
++
++        /*
++         * Drain RX FIFO in 32-bit words. Copy only the requested
++         * number of bytes from the final partial word.
++         */
++        for (offset = 0; offset < length; offset += 4u) {
++            uint32_t word = ang_touch_read(g_touch.spi, SPI_RX_DATA);
++            unsigned count = length - offset;
++
++            if (count > 4u)
++                count = 4u;
++
++            memcpy(rx + offset, &word, count);
++        }
++
++        __asm__ volatile("dsb sy" ::: "memory");
++
++        cmd = ang_touch_read(g_touch.spi, SPI_CMD);
++        cmd &= ~(SPI_CMD_ACT | SPI_CMD_RESUME |
++            SPI_CMD_TX_DMA | SPI_CMD_RX_DMA);
++        cmd |= SPI_CMD_PAUSE_EN;
++        ang_touch_write(g_touch.spi, SPI_CMD, cmd);
++
++        ang_touch_delay_us(ANGELICAN_TOUCH_CS_HIGH_US);
++        return 0;
++    }
++
++    /*
++     * Larger transfers: retain the existing DMA implementation.
++     */
++    memcpy(g_touch_dma_tx, tx, length);
++    memset(g_touch_dma_rx, 0, length);
++
++    tx_pa = ml_vtophys((vm_offset_t)g_touch_dma_tx);
++    rx_pa = ml_vtophys((vm_offset_t)g_touch_dma_rx);
++
++    if (tx_pa == 0 || rx_pa == 0 ||
++        (uint64_t)tx_pa >= (1ull << 36) ||
++        (uint64_t)rx_pa >= (1ull << 36)) {
++        printf("ANGELICAN TOUCH: invalid DMA addresses tx=%#llx rx=%#llx\n",
++            (unsigned long long)tx_pa,
++            (unsigned long long)rx_pa);
++        return EFAULT;
++    }
++
++    flush_dcache((vm_offset_t)g_touch_dma_tx, length, FALSE);
++    flush_dcache((vm_offset_t)g_touch_dma_rx, length, FALSE);
++
++    __asm__ volatile("dsb sy" ::: "memory");
++
++    ang_touch_write(g_touch.spi, SPI_TX_SRC, (uint32_t)tx_pa);
++    ang_touch_write(g_touch.spi, SPI_RX_DST, (uint32_t)rx_pa);
++    ang_touch_write(g_touch.spi, SPI_TX_SRC_HI,
++        (uint32_t)((uint64_t)tx_pa >> 32));
++    ang_touch_write(g_touch.spi, SPI_RX_DST_HI,
++        (uint32_t)((uint64_t)rx_pa >> 32));
++
++    cmd = ang_touch_read(g_touch.spi, SPI_CMD);
++    cmd |= SPI_CMD_TX_DMA | SPI_CMD_RX_DMA;
++    ang_touch_write(g_touch.spi, SPI_CMD, cmd);
++
 +    ang_touch_write(g_touch.spi, SPI_CMD, cmd | SPI_CMD_ACT);
++
 +    for (unsigned elapsed = 0; elapsed < 5000u; ++elapsed) {
 +        if ((ang_touch_read(g_touch.spi, SPI_CMD) & SPI_CMD_ACT) == 0) {
 +            complete = true;
@@ -1296,28 +1394,34 @@ index 0000000..883f88d
 +        printf("ANGELICAN TOUCH: SPI DMA timeout CMD=%#x STATUS0=%#x\n",
 +            ang_touch_read(g_touch.spi, SPI_CMD),
 +            ang_touch_read(g_touch.spi, SPI_STATUS0));
++
 +        ang_touch_spi_hw_reset();
++
 +        cmd = ang_touch_read(g_touch.spi, SPI_CMD);
-+        cmd &= ~(SPI_CMD_TX_DMA | SPI_CMD_RX_DMA | SPI_CMD_ACT | SPI_CMD_RESUME);
++        cmd &= ~(SPI_CMD_TX_DMA | SPI_CMD_RX_DMA |
++            SPI_CMD_ACT | SPI_CMD_RESUME);
 +        cmd |= SPI_CMD_PAUSE_EN;
 +        ang_touch_write(g_touch.spi, SPI_CMD, cmd);
++
 +        return ETIMEDOUT;
 +    }
 +
 +    __asm__ volatile("dsb sy" ::: "memory");
++
 +    flush_dcache((vm_offset_t)g_touch_dma_rx, length, FALSE);
 +    memcpy(rx, g_touch_dma_rx, length);
 +
-+    /* Disable DMA and deassert CS.  The MTK Linux driver uses PAUSE_EN when
-+     * deselecting a device; keep this behavior for the next command boundary. */
 +    cmd = ang_touch_read(g_touch.spi, SPI_CMD);
-+    cmd &= ~(SPI_CMD_TX_DMA | SPI_CMD_RX_DMA | SPI_CMD_ACT | SPI_CMD_RESUME);
++    cmd &= ~(SPI_CMD_TX_DMA | SPI_CMD_RX_DMA |
++        SPI_CMD_ACT | SPI_CMD_RESUME);
 +    cmd |= SPI_CMD_PAUSE_EN;
 +    ang_touch_write(g_touch.spi, SPI_CMD, cmd);
++
 +    ang_touch_delay_us(ANGELICAN_TOUCH_CS_HIGH_US);
 +
 +    return 0;
 +}
++
 +
 +/* -------------------------------------------------------------------------- */
 +/* FocalTech transaction framing                                                */
