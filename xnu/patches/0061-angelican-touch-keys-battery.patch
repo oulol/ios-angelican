@@ -84,10 +84,10 @@ index 0000000..d9816df
 +#endif /* _BSD_DEV_ANGELICAN_BATTERY_H_ */
 diff --git a/bsd/dev/angelican_keys.c b/bsd/dev/angelican_keys.c
 new file mode 100644
-index 0000000..31aff74
+index 0000000..2855c1e
 --- /dev/null
 +++ b/bsd/dev/angelican_keys.c
-@@ -0,0 +1,675 @@
+@@ -0,0 +1,677 @@
 +
 +/*
 + * ANGELICAN MT6765 keypad bridge.
@@ -132,8 +132,10 @@ index 0000000..31aff74
 +
 +#include <sys/param.h>
 +#include <sys/systm.h>
++#include <kern/clock.h>
 +#include <kern/thread.h>
 +#include <pexpert/pexpert.h>
++#include <kern/sched_prim.h>
 +#include <machine/machine_routines.h>
 +
 +#include <stdint.h>
