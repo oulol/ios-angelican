@@ -1,0 +1,1817 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index b133ca2..1a35e10 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -106,6 +106,8 @@ bsd/dev/random/randomdev.c		standard
+ bsd/dev/memdev.c			standard
+ bsd/dev/angelican_emmc.c	standard
+ bsd/dev/angelican_sdcard.c	standard
++bsd/dev/angelican_touch.c            standard
++bsd/dev/angelican_keys.c             standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/angelican_emmc.c b/bsd/dev/angelican_emmc.c
+index 240c51b..97dbd4b 100644
+--- a/bsd/dev/angelican_emmc.c
++++ b/bsd/dev/angelican_emmc.c
+@@ -72,6 +72,8 @@ struct mmc_info {
+ /* ml_io_map is declared in osfmk/arm/machine_routines.h in some XNU trees,
+  * but not exported to every BSD compilation unit. */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void angelican_touch_init(void);
++extern void angelican_keys_init(void);
+ 
+ /* ------------------------------------------------------------------------- */
+ /* MT6765 / MT6357 addresses                                                  */
+@@ -1488,6 +1490,14 @@ angelican_emmc_init(void)
+         wanted, (unsigned long long)angelican_emmc.first_lba,
+         (unsigned long long)(angelican_emmc.nsectors * MMC_SECTOR_SIZE >> 20));
+     lck_mtx_unlock(&angelican_emmc_lock);
++
++    error = angelican_touch_init();
++    if (error != 0)
++        printf("ANGELICAN TOUCH: init failed (%d)\n", error);
++
++    error = angelican_keys_init();
++    if (error != 0)
++        printf("ANGELICAN KEYS: init failed (%d)\n", error);
+     return 0;
+ }
+ 
+diff --git a/bsd/dev/angelican_keys.c b/bsd/dev/angelican_keys.c
+new file mode 100644
+index 0000000..d2f775f
+--- /dev/null
++++ b/bsd/dev/angelican_keys.c
+@@ -0,0 +1,677 @@
++
++/*
++ * ANGELICAN MT6765 keypad bridge.
++ *
++ * KPD:
++ *   Base:       0x10010000
++ *   KP_MEM1:    0x0004
++ *   5 x 16-bit KP_MEM registers, 4-byte stride.
++ *   Active-low: zero means pressed.
++ *
++ * Physical button mapping, copied from the Angelican shim:
++ *   Volume Up:   KP_MEM1 & 0x0201
++ *   Volume Down: KP_MEM1 & 0x0402
++ *
++ *   A button is pressed when ANY bit in its mask is zero.
++ *
++ * PMIC:
++ *   PWRAP base:  0x1000D000
++ *   WACS2_CMD:   0x0C20
++ *   WACS2_RDATA: 0x0C24
++ *   WACS2_VLDCLR:0x0C28
++ *
++ *   MT6357 TOPSTATUS: 0x0024, bit 1, active-low power key.
++ *
++ * Optional custom matrix mapping:
++ *   angelicankpd=1 angelicankpdmap=12:3
++ *
++ * Mapping syntax:
++ *   left  = matrix index 0..71
++ *   right = HID key 0=power, 1=volume-up,
++ *                         2=volume-down, 3=home
++ *
++ * The custom map is additive. It is not required for the three
++ * physical buttons above.
++ *
++ * This driver polls the controllers; it does not install IRQ 180.
++ */
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++
++#include <stdint.h>
++#include <stdbool.h>
++
++/* --------------------------------------------------------- */
++/* KPD                                                        */
++/* --------------------------------------------------------- */
++
++#define ANGELICAN_KPD_PA          0x10010000u
++#define ANGELICAN_KPD_SIZE        0x1000u
++
++#define KP_MEM1                   0x0004u
++#define KP_DEBOUNCE               0x0018u
++#define KP_EN                     0x0024u
++
++#define ANGELICAN_KPD_KEYS        72
++#define ANGELICAN_KPD_MEMS        5
++
++#define KPD_VOLUME_UP_MASK        0x0201u
++#define KPD_VOLUME_DOWN_MASK      0x0402u
++
++/* --------------------------------------------------------- */
++/* MT6357 PWRAP                                                */
++/* --------------------------------------------------------- */
++
++#define ANGELICAN_PWRAP_PA        0x1000D000u
++#define ANGELICAN_PWRAP_SIZE      0x1000u
++
++#define PWRAP_WACS2_CMD           0x0C20u
++#define PWRAP_WACS2_RDATA         0x0C24u
++#define PWRAP_WACS2_VLDCLR        0x0C28u
++
++#define PWRAP_FSM_SHIFT           16u
++#define PWRAP_FSM_MASK            0x7u
++
++#define PWRAP_FSM_IDLE            0u
++#define PWRAP_FSM_WFVLDCLR        6u
++
++#define PWRAP_TIMEOUT             10000u
++
++#define MT6357_TOPSTATUS          0x0024u
++#define MT6357_POWER_KEY_MASK     0x0002u
++
++/* --------------------------------------------------------- */
++/* Polling / debounce                                          */
++/* --------------------------------------------------------- */
++
++#define ANGELICAN_KEYS_POLL_HZ    50
++#define ANGELICAN_KEYS_DEBOUNCE   2
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int hz;
++extern void angelican_hid_key(int key, int down);
++
++static vm_offset_t g_kpd;
++static vm_offset_t g_pwrap;
++
++static int8_t g_map[ANGELICAN_KPD_KEYS];
++
++/* One stable/candidate state per HID key. */
++static bool g_key_state[4];
++static bool g_candidate_state[4];
++static unsigned g_candidate_count[4];
++
++/* Last successfully sampled PMIC power-key state. */
++static bool g_pmic_pressed;
++static bool g_pmic_valid;
++
++static bool g_started;
++static int g_sleep_chan;
++
++/* --------------------------------------------------------- */
++/* MMIO helpers                                                */
++/* --------------------------------------------------------- */
++
++static inline uint16_t
++kpd_read16(unsigned offset)
++{
++    uint16_t value =
++        *(volatile uint16_t *)(g_kpd + offset);
++
++    __asm__ volatile("dmb oshld" ::: "memory");
++
++    return value;
++}
++
++/*
++ * The shim reads KP_MEM1 as a 32-bit value.
++ * Keep the same access width for its button masks.
++ */
++static inline uint32_t
++kpd_read32(unsigned offset)
++{
++    uint32_t value =
++        *(volatile uint32_t *)(g_kpd + offset);
++
++    __asm__ volatile("dmb oshld" ::: "memory");
++
++    return value;
++}
++
++static inline void
++kpd_write16(unsigned offset, uint16_t value)
++{
++    __asm__ volatile("dmb oshst" ::: "memory");
++
++    *(volatile uint16_t *)(g_kpd + offset) = value;
++
++    __asm__ volatile("dsb osh" ::: "memory");
++}
++
++static inline uint32_t
++pwrap_read32(unsigned offset)
++{
++    uint32_t value =
++        *(volatile uint32_t *)(g_pwrap + offset);
++
++    __asm__ volatile("dmb oshld" ::: "memory");
++
++    return value;
++}
++
++static inline void
++pwrap_write32(unsigned offset, uint32_t value)
++{
++    *(volatile uint32_t *)(g_pwrap + offset) = value;
++
++    __asm__ volatile("dsb osh" ::: "memory");
++}
++
++/* --------------------------------------------------------- */
++/* PWRAP                                                       */
++/* --------------------------------------------------------- */
++
++static unsigned
++pwrap_fsm_state(void)
++{
++    uint32_t value = pwrap_read32(PWRAP_WACS2_RDATA);
++
++    return (value >> PWRAP_FSM_SHIFT) & PWRAP_FSM_MASK;
++}
++
++/*
++ * Wait until WACS2 is idle.
++ *
++ * Recover from a previous read left in WFVLDCLR by clearing
++ * its valid-data indication before trying another transaction.
++ */
++static bool
++pwrap_wait_idle(void)
++{
++    for (unsigned i = 0; i < PWRAP_TIMEOUT; i++) {
++        unsigned state = pwrap_fsm_state();
++
++        if (state == PWRAP_FSM_IDLE) {
++            return true;
++        }
++
++        if (state == PWRAP_FSM_WFVLDCLR) {
++            pwrap_write32(PWRAP_WACS2_VLDCLR, 1);
++        }
++
++        __asm__ volatile("yield");
++    }
++
++    return false;
++}
++
++static bool
++pwrap_wait_valid(void)
++{
++    for (unsigned i = 0; i < PWRAP_TIMEOUT; i++) {
++        if (pwrap_fsm_state() == PWRAP_FSM_WFVLDCLR) {
++            return true;
++        }
++
++        __asm__ volatile("yield");
++    }
++
++    return false;
++}
++
++/*
++ * Read one 16-bit PMIC register through WACS2.
++ *
++ * The address is a byte address. WACS2_CMD stores the
++ * 16-bit register address in bits 31:16 as (address >> 1).
++ */
++static bool
++pwrap_read16(uint16_t address, uint16_t *result)
++{
++    uint32_t command;
++    uint32_t value;
++
++    if (!g_pwrap || !result) {
++        return false;
++    }
++
++    if (!pwrap_wait_idle()) {
++        return false;
++    }
++
++    command = ((uint32_t)(address >> 1) << 16);
++
++    pwrap_write32(PWRAP_WACS2_CMD, command);
++
++    if (!pwrap_wait_valid()) {
++        /*
++         * If the transaction actually reached WFVLDCLR
++         * at the timeout boundary, release it.
++         */
++        if (pwrap_fsm_state() == PWRAP_FSM_WFVLDCLR) {
++            pwrap_write32(PWRAP_WACS2_VLDCLR, 1);
++        }
++
++        return false;
++    }
++
++    value = pwrap_read32(PWRAP_WACS2_RDATA);
++    *result = (uint16_t)(value & 0xFFFFu);
++
++    pwrap_write32(PWRAP_WACS2_VLDCLR, 1);
++
++    return pwrap_wait_idle();
++}
++
++/*
++ * MT6357 TOPSTATUS bit 1:
++ *   0 = power key pressed
++ *   1 = power key released
++ */
++static bool
++pmic_read_power_key(bool *pressed)
++{
++    uint16_t status;
++
++    if (!pressed || !pwrap_read16(MT6357_TOPSTATUS, &status)) {
++        return false;
++    }
++
++    *pressed = (status & MT6357_POWER_KEY_MASK) == 0;
++
++    return true;
++}
++
++/* --------------------------------------------------------- */
++/* Optional matrix-map parser                                  */
++/* --------------------------------------------------------- */
++
++static void
++kpd_clear_map(void)
++{
++    for (unsigned i = 0; i < ANGELICAN_KPD_KEYS; i++) {
++        g_map[i] = -1;
++    }
++}
++
++static bool
++parse_uint(const char **cursor, unsigned *out)
++{
++    const char *p = *cursor;
++    unsigned value = 0;
++    bool any = false;
++
++    while (*p >= '0' && *p <= '9') {
++        unsigned digit = (unsigned)(*p - '0');
++
++        if (value > (0xFFFFFFFFu - digit) / 10u) {
++            return false;
++        }
++
++        value = value * 10u + digit;
++        any = true;
++        p++;
++    }
++
++    if (!any) {
++        return false;
++    }
++
++    *cursor = p;
++    *out = value;
++
++    return true;
++}
++
++/*
++ * No map is a valid configuration: the fixed shim-derived
++ * volume keys and PMIC power key still work.
++ */
++static bool
++kpd_parse_map(void)
++{
++    char text[160] = { 0 };
++    const char *p;
++    unsigned mapped = 0;
++
++    kpd_clear_map();
++
++    if (!PE_parse_boot_argn("angelicankpdmap", text, sizeof(text))) {
++        return true;
++    }
++
++    p = text;
++
++    while (*p) {
++        unsigned index;
++        unsigned key;
++
++        if (!parse_uint(&p, &index) || *p != ':') {
++            printf("ANGELICAN KEYS: malformed angelicankpdmap\n");
++            kpd_clear_map();
++            return false;
++        }
++
++        p++;
++
++        if (!parse_uint(&p, &key) ||
++            index >= ANGELICAN_KPD_KEYS ||
++            key > 3 ||
++            g_map[index] != -1) {
++            printf("ANGELICAN KEYS: invalid or duplicate map entry\n");
++            kpd_clear_map();
++            return false;
++        }
++
++        g_map[index] = (int8_t)key;
++        mapped++;
++
++        if (*p == '\0') {
++            break;
++        }
++
++        if (*p != ',') {
++            printf("ANGELICAN KEYS: invalid map separator\n");
++            kpd_clear_map();
++            return false;
++        }
++
++        p++;
++
++        if (*p == '\0') {
++            printf("ANGELICAN KEYS: trailing comma in map\n");
++            kpd_clear_map();
++            return false;
++        }
++    }
++
++    return mapped != 0;
++}
++
++/* --------------------------------------------------------- */
++/* Public event entry points                                   */
++/* --------------------------------------------------------- */
++
++void
++angelican_keys_report(int key, int down)
++{
++    if (key >= 0 && key <= 3) {
++        angelican_hid_key(key, down != 0);
++    }
++}
++
++void
++angelican_keys_pmic_power_event(int down)
++{
++    angelican_keys_report(0, down);
++}
++
++void
++angelican_keys_volume_up_event(int down)
++{
++    angelican_keys_report(1, down);
++}
++
++void
++angelican_keys_volume_down_event(int down)
++{
++    angelican_keys_report(2, down);
++}
++
++/* --------------------------------------------------------- */
++/* Hardware sampling                                           */
++/* --------------------------------------------------------- */
++
++/*
++ * Build one logical pressed state per HID key.
++ *
++ * Multiple matrix positions mapped to the same HID key are
++ * ORed together, so one position releasing cannot release
++ * a key while another mapped position remains pressed.
++ */
++static void
++kpd_collect_keys(bool raw[4])
++{
++    uint16_t mem[ANGELICAN_KPD_MEMS];
++    uint32_t shim_status;
++
++    for (unsigned key = 0; key < 4; key++) {
++        raw[key] = false;
++    }
++
++    if (g_kpd) {
++        /*
++         * Read the exact register used by the shim.
++         *
++         * The masks are unchanged:
++         *   Volume Up:   0x0201
++         *   Volume Down: 0x0402
++         *
++         * The shim's condition is (value & mask) != mask.
++         */
++        shim_status = kpd_read32(KP_MEM1);
++
++        raw[1] =
++            (shim_status & KPD_VOLUME_UP_MASK) !=
++            KPD_VOLUME_UP_MASK;
++
++        raw[2] =
++            (shim_status & KPD_VOLUME_DOWN_MASK) !=
++            KPD_VOLUME_DOWN_MASK;
++
++        /* Read the five 16-bit matrix registers. */
++        for (unsigned i = 0; i < ANGELICAN_KPD_MEMS; i++) {
++            mem[i] = kpd_read16(KP_MEM1 + i * 4);
++        }
++
++        /* Only eight bits of MEM5 belong to the 72-key matrix. */
++        mem[4] &= 0x00FFu;
++
++        /*
++         * Apply optional user-supplied matrix mappings.
++         * A zero bit means pressed.
++         */
++        for (unsigned i = 0; i < ANGELICAN_KPD_KEYS; i++) {
++            int key = g_map[i];
++
++            if (key < 0) {
++                continue;
++            }
++
++            unsigned reg = i / 16;
++            unsigned bit = i % 16;
++
++            if ((mem[reg] & (1u << bit)) == 0) {
++                raw[key] = true;
++            }
++        }
++    }
++
++    /*
++     * Preserve the last known PMIC state if a PWRAP read
++     * temporarily fails. Do not synthesize a release on error.
++     */
++    if (g_pwrap) {
++        bool pressed;
++
++        if (pmic_read_power_key(&pressed)) {
++            g_pmic_pressed = pressed;
++            g_pmic_valid = true;
++        }
++    }
++
++    if (g_pmic_valid && g_pmic_pressed) {
++        raw[0] = true;
++    }
++}
++
++/* --------------------------------------------------------- */
++/* Debouncing / HID delivery                                   */
++/* --------------------------------------------------------- */
++
++static void
++kpd_process_key(unsigned key, bool pressed)
++{
++    if (pressed == g_key_state[key]) {
++        g_candidate_state[key] = pressed;
++        g_candidate_count[key] = 0;
++        return;
++    }
++
++    if (pressed != g_candidate_state[key]) {
++        g_candidate_state[key] = pressed;
++        g_candidate_count[key] = 1;
++        return;
++    }
++
++    if (++g_candidate_count[key] < ANGELICAN_KEYS_DEBOUNCE) {
++        return;
++    }
++
++    g_key_state[key] = pressed;
++    g_candidate_count[key] = 0;
++
++    angelican_hid_key((int)key, pressed ? 1 : 0);
++
++    printf("ANGELICAN KEYS: HID %u %s\n",
++        key, pressed ? "down" : "up");
++}
++
++static void
++kpd_sample(void)
++{
++    bool raw[4];
++
++    kpd_collect_keys(raw);
++
++    for (unsigned key = 0; key < 4; key++) {
++        kpd_process_key(key, raw[key]);
++    }
++}
++
++/* --------------------------------------------------------- */
++/* Polling thread                                              */
++/* --------------------------------------------------------- */
++
++static void
++angelican_kpd_thread(__unused void *arg,
++                     __unused wait_result_t wr)
++{
++    bool initial[4];
++
++    g_kpd = ml_io_map(
++        ANGELICAN_KPD_PA,
++        ANGELICAN_KPD_SIZE
++    );
++
++    g_pwrap = ml_io_map(
++        ANGELICAN_PWRAP_PA,
++        ANGELICAN_PWRAP_SIZE
++    );
++
++    if (!g_kpd) {
++        printf("ANGELICAN KEYS: KPD MMIO map failed\n");
++    }
++
++    if (!g_pwrap) {
++        printf("ANGELICAN KEYS: PWRAP MMIO map failed; power key unavailable\n");
++    }
++
++    if (!g_kpd && !g_pwrap) {
++        return;
++    }
++
++    if (!kpd_parse_map()) {
++        printf("ANGELICAN KEYS: ignoring custom map; fixed buttons remain enabled\n");
++    }
++
++    if (g_kpd) {
++        /*
++         * Enable the keypad scanner and set hardware debounce.
++         * Do not change the matrix register contents.
++         */
++        kpd_write16(KP_DEBOUNCE, 20);
++        kpd_write16(KP_EN, 1);
++
++        delay(5000);
++    }
++
++    /*
++     * Establish initial state. Report a key already held when
++     * this driver starts instead of silently adopting it as
++     * the released baseline.
++     */
++    kpd_collect_keys(initial);
++
++    for (unsigned key = 0; key < 4; key++) {
++        g_key_state[key] = initial[key];
++        g_candidate_state[key] = initial[key];
++        g_candidate_count[key] = 0;
++
++        if (initial[key]) {
++            angelican_hid_key((int)key, 1);
++        }
++    }
++
++    printf("ANGELICAN KEYS: MT6765 polling active"
++           " (KPD=%s, PMIC=%s)\n",
++        g_kpd ? "yes" : "no",
++        g_pwrap ? "yes" : "no");
++
++    for (;;) {
++        kpd_sample();
++
++        (void)tsleep(
++            &g_sleep_chan,
++            PZERO,
++            "angelkpd",
++            hz >= ANGELICAN_KEYS_POLL_HZ
++                ? hz / ANGELICAN_KEYS_POLL_HZ
++                : 1
++        );
++    }
++}
++
++/* --------------------------------------------------------- */
++/* Startup                                                     */
++/* --------------------------------------------------------- */
++
++void
++angelican_keys_init(void)
++{
++    int enabled = 0;
++    thread_t thread;
++
++    if (!PE_parse_boot_argn(
++            "angelicankpd",
++            &enabled,
++            sizeof(enabled)) || !enabled) {
++        return;
++    }
++
++    if (!__sync_bool_compare_and_swap(&g_started, false, true)) {
++        return;
++    }
++
++    if (kernel_thread_start(
++            angelican_kpd_thread,
++            NULL,
++            &thread) == KERN_SUCCESS) {
++        thread_deallocate(thread);
++    } else {
++        g_started = false;
++        printf("ANGELICAN KEYS: failed to start KPD thread\n");
++    }
++}
++
++#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
+diff --git a/bsd/dev/angelican_keys.h b/bsd/dev/angelican_keys.h
+new file mode 100644
+index 0000000..485673c
+--- /dev/null
++++ b/bsd/dev/angelican_keys.h
+@@ -0,0 +1,20 @@
++#ifndef _BSD_DEV_ANGELICAN_KEYS_H_
++#define _BSD_DEV_ANGELICAN_KEYS_H_
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Start the optional MT6765 KPD matrix poller (enabled by angelicankpd=1). */
++void angelican_keys_init(void);
++
++/* Event bridge for PMIC/EINT code. key: 0 power, 1 volume up, 2 volume down, 3 home. */
++void angelican_keys_report(int key, int down);
++void angelican_keys_pmic_power_event(int down);
++void angelican_keys_volume_up_event(int down);
++void angelican_keys_volume_down_event(int down);
++
++#ifdef __cplusplus
++}
++#endif
++#endif /* _BSD_DEV_ANGELICAN_KEYS_H_ */
+diff --git a/bsd/dev/angelican_sdcard.c b/bsd/dev/angelican_sdcard.c
+index 858328e..9c7ca30 100644
+--- a/bsd/dev/angelican_sdcard.c
++++ b/bsd/dev/angelican_sdcard.c
+@@ -70,6 +70,8 @@ struct mmc_info {
+ /* ml_io_map is declared in osfmk/arm/machine_routines.h in some XNU trees,
+  * but not exported to every BSD compilation unit. */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void angelican_touch_init(void);
++extern void angelican_keys_init(void);
+ 
+ /* ------------------------------------------------------------------------- */
+ /* MT6765 / MT6357 addresses                                                  */
+@@ -1556,6 +1558,14 @@ static int angelican_sd_init(void)
+         wanted, (unsigned long long)angelican_sd_disk.first_lba,
+         (unsigned long long)(angelican_sd_disk.nsectors * MMC_SECTOR_SIZE >> 20));
+     lck_mtx_unlock(&angelican_sd_lock);
++
++    error = angelican_touch_init();
++    if (error != 0)
++        printf("ANGELICAN TOUCH: init failed (%d)\n", error);
++
++    error = angelican_keys_init();
++    if (error != 0)
++        printf("ANGELICAN KEYS: init failed (%d)\n", error);
+     return 0;
+ }
+ 
+diff --git a/bsd/dev/angelican_touch.c b/bsd/dev/angelican_touch.c
+new file mode 100644
+index 0000000..2982e3a
+--- /dev/null
++++ b/bsd/dev/angelican_touch.c
+@@ -0,0 +1,1015 @@
++/*
++ * ANGELICAN — FocalTech FT8006S touchscreen driver
++ *
++ * Target:
++ *   Xiaomi Redmi 9C NFC (angelican), MediaTek MT6765
++ *
++ * Board data taken from the vendor angelican touchscreen DTS:
++ *   SPI3       0x11013000, mode 0, 8 bit, 9.6 MHz, CS0
++ *   SPI3 pins  GPIO21=MISO, GPIO22=CSB, GPIO23=MOSI, GPIO24=CLK (mux 1)
++ *   Reset      GPIO174, active-low pulse
++ *   IRQ        GPIO0, active-low (EINT13)
++ *   Contacts   10; coordinate space 720 x 1600
++ *
++ * The driver is deliberately separate from AngelicanHID.  It owns the
++ * controller, transport, report validation, contact state, and recovery;
++ * it forwards normalized contact events through angelican_hid_touch().
++ * It does not create another HID service and does not upload firmware.
++ *
++ * The FT8006S SPI framing and report parser follow Xiaomi's vendor
++ * ft8006s_spi implementation.  The MT6765 controller is programmed using
++ * the register/DMA model in spi-mt65xx.c.  Transfers larger than the MTK
++ * 32-byte FIFO are DMA-backed; the 71-byte touch read is never sent through
++ * the FIFO path.
++ *
++ * IMPORTANT INTEGRATION NOTES:
++ *   - Include this file in the ARM64 BSD kernel build.
++ *   - Call angelican_touch_init() once after kernel threads can run and
++ *     after the board's early bring-up has completed.
++ *   - Confirm that AngelicanHID exports the exact hook prototype below.
++ *   - This driver has not been run on physical hardware.  See the companion
++ *     ANGELICAN_TOUCH_INTEGRATION.md before enabling it in a booting build.
++ */
++
++#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <string.h>
++
++#include "angelican_touch.h"
++
++/* AngelicanHID owns event construction and delivery. */
++extern void angelican_hid_touch(int finger, int down, int x, int y);
++
++/* These are exported by XNU's ARM64 machine layer. */
++extern vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t size);
++extern vm_offset_t ml_vtophys(vm_offset_t va);
++extern void flush_dcache(vm_offset_t va, unsigned length, boolean_t invalidate);
++extern kern_return_t thread_terminate(thread_t thread);
++
++/* -------------------------------------------------------------------------- */
++/* Board addresses and geometry                                                */
++
++#define ANGELICAN_TOUCH_SPI_PA       0x11013000u
++#define ANGELICAN_TOUCH_SPI_SIZE     0x1000u
++#define ANGELICAN_TOUCH_GPIO_PA      0x10005000u
++#define ANGELICAN_TOUCH_GPIO_SIZE    0x1000u
++#define ANGELICAN_TOUCH_TOPCK_PA     0x10000000u
++#define ANGELICAN_TOUCH_TOPCK_SIZE   0x1000u
++#define ANGELICAN_TOUCH_INFRA_PA     0x10001000u
++#define ANGELICAN_TOUCH_INFRA_SIZE   0x1000u
++
++#define ANGELICAN_TOUCH_WIDTH        720u
++#define ANGELICAN_TOUCH_HEIGHT       1600u
++#define ANGELICAN_TOUCH_MAX          10u
++#define ANGELICAN_TOUCH_FRAME_DATA   62u
++#define ANGELICAN_TOUCH_SPI_MAX      128u
++#define ANGELICAN_TOUCH_POLL_MS      5u
++#define ANGELICAN_TOUCH_HEARTBEAT    20u /* 100 ms while contacts are down */
++#define ANGELICAN_TOUCH_MAX_ERRORS   8u
++#define ANGELICAN_TOUCH_RETRIES      3u
++#define ANGELICAN_TOUCH_CS_HIGH_US   150u
++
++/* MT6765 vendor clock tree: spi_sel parent 1 is syspll3_d2. */
++#define ANGELICAN_TOUCH_SPI_INPUT_HZ  218400000u
++#define ANGELICAN_TOUCH_SPI_HZ        9600000u
++
++/* -------------------------------------------------------------------------- */
++/* MT6765 SPI controller registers                                             */
++
++#define SPI_CFG0            0x000u
++#define SPI_CFG1            0x004u
++#define SPI_TX_SRC           0x008u
++#define SPI_RX_DST           0x00cu
++#define SPI_CMD              0x018u
++#define SPI_STATUS0          0x01cu
++#define SPI_PAD_SEL          0x024u
++#define SPI_CFG2             0x028u
++#define SPI_TX_SRC_HI        0x02cu
++#define SPI_RX_DST_HI        0x030u
++
++#define SPI_CMD_ACT          (1u << 0)
++#define SPI_CMD_RESUME       (1u << 1)
++#define SPI_CMD_RST          (1u << 2)
++#define SPI_CMD_PAUSE_EN     (1u << 4)
++#define SPI_CMD_DEASSERT     (1u << 5)
++#define SPI_CMD_SAMPLE_SEL   (1u << 6)
++#define SPI_CMD_CS_POL       (1u << 7)
++#define SPI_CMD_CPHA         (1u << 8)
++#define SPI_CMD_CPOL         (1u << 9)
++#define SPI_CMD_RX_DMA       (1u << 10)
++#define SPI_CMD_TX_DMA       (1u << 11)
++#define SPI_CMD_TXMSBF       (1u << 12)
++#define SPI_CMD_RXMSBF       (1u << 13)
++#define SPI_CMD_RX_ENDIAN    (1u << 14)
++#define SPI_CMD_TX_ENDIAN    (1u << 15)
++#define SPI_CMD_FINISH_IE    (1u << 16)
++#define SPI_CMD_PAUSE_IE     (1u << 17)
++
++#define SPI_CFG1_CS_IDLE_MASK       0x000000ffu
++#define SPI_CFG1_PACKET_LOOP_MASK   0x0000ff00u
++#define SPI_CFG1_PACKET_LEN_MASK    0x03ff0000u
++#define SPI_CFG1_PACKET_LEN_SHIFT   16u
++
++/* -------------------------------------------------------------------------- */
++/* MT6765 pin controller register layout                                      */
++
++#define GPIO_MODE_BASE       0x300u
++#define GPIO_DIR_BASE        0x000u
++#define GPIO_DOUT_BASE       0x100u
++#define GPIO_DIN_BASE        0x200u
++
++#define GPIO_MODE_OFF(pin)   (GPIO_MODE_BASE + (((pin) / 8u) * 0x10u))
++#define GPIO_MODE_SHIFT(pin) (((pin) % 8u) * 4u)
++#define GPIO_BANK_OFF(pin, base) ((base) + (((pin) / 32u) * 0x10u))
++#define GPIO_BIT(pin)        (1u << ((pin) % 32u))
++
++#define TOUCH_GPIO_RESET     174u
++#define TOUCH_GPIO_IRQ       0u
++
++/* -------------------------------------------------------------------------- */
++/* MTK clock control                                                            */
++
++#define TOPCK_CLK_CFG_2      0x060u
++#define TOPCK_CLK_CFG_UPDATE 0x004u
++#define TOPCK_SPI_SEL_SHIFT  24u
++#define TOPCK_SPI_SEL_MASK   (3u << TOPCK_SPI_SEL_SHIFT)
++#define TOPCK_SPI_SEL_SYSPLL3_D2 (1u << TOPCK_SPI_SEL_SHIFT)
++#define TOPCK_UPDATE_SPI_SEL (1u << 11)
++
++#define INFRA_IFR4_SET       0x0a4u
++#define INFRA_IFR4_STATUS    0x0acu
++#define INFRA_SPI3_GATE      (1u << 10)
++
++/* -------------------------------------------------------------------------- */
++/* FocalTech FT8006S protocol                                                   */
++
++#define FTS_CMD_START1       0x55u
++#define FTS_CMD_START2       0xaau
++#define FTS_CMD_READ_ID      0x90u
++#define FTS_CMD_READ_POINTS  0x01u
++#define FTS_REG_CHIP_ID      0xa3u
++#define FTS_REG_CHIP_ID2     0x9fu
++
++#define FTS_SPI_WRITE        0x00u
++#define FTS_SPI_READ_CRC     0xa0u /* READ | DATA_CRC_EN */
++#define FTS_SPI_DUMMY        3u
++#define FTS_SPI_HEADER       4u
++#define FTS_SPI_READ_TRAILER 2u
++
++#define FTS_STATUS_MASK      0xf0u
++#define FTS_STATUS_READY     0x90u
++#define FTS_EVENT_DOWN       0u
++#define FTS_EVENT_UP         1u
++#define FTS_EVENT_CONTACT   2u
++#define FTS_MAX_ID           0x0au
++#define FTS_RECORD_SIZE      6u
++#define FTS_REPORT_SIZE      (2u + (ANGELICAN_TOUCH_MAX * FTS_RECORD_SIZE))
++
++/* -------------------------------------------------------------------------- */
++/* Runtime state                                                                */
++
++struct angelican_touch_state {
++    vm_offset_t spi;
++    vm_offset_t gpio;
++    vm_offset_t topck;
++    vm_offset_t infra;
++
++    bool started;
++    bool spi_ready;
++    bool identified;
++    uint8_t boot_id_hi;
++    uint8_t boot_id_lo;
++
++    uint32_t active_mask;
++    int last_x[ANGELICAN_TOUCH_MAX];
++    int last_y[ANGELICAN_TOUCH_MAX];
++
++    unsigned consecutive_errors;
++    unsigned heartbeat_ticks;
++};
++
++static struct angelican_touch_state g_touch;
++static int g_touch_wait_channel;
++
++/* The DMA engine consumes physical addresses.  Page-aligned buffers are
++ * guaranteed not to cross a 4 KiB boundary for the maximum 128-byte transfer. */
++static uint8_t g_touch_dma_tx[4096] __attribute__((aligned(4096)));
++static uint8_t g_touch_dma_rx[4096] __attribute__((aligned(4096)));
++
++static inline uint32_t
++ang_touch_read(vm_offset_t base, uint32_t off)
++{
++    uint32_t value = *(volatile uint32_t *)(base + off);
++    __asm__ volatile("dmb oshld" ::: "memory");
++    return value;
++}
++
++static inline void
++ang_touch_write(vm_offset_t base, uint32_t off, uint32_t value)
++{
++    __asm__ volatile("dmb oshst" ::: "memory");
++    *(volatile uint32_t *)(base + off) = value;
++    __asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++ang_touch_wait_ms(unsigned ms)
++{
++    uint64_t deadline;
++    clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++    (void)assert_wait_deadline(&g_touch_wait_channel, THREAD_UNINT, deadline);
++    thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++ang_touch_delay_us(unsigned us)
++{
++    delay((int)us);
++}
++
++static bool
++ang_touch_wait_mask(vm_offset_t base, uint32_t off, uint32_t mask,
++    bool set, unsigned timeout_us)
++{
++    for (unsigned elapsed = 0; elapsed < timeout_us; ++elapsed) {
++        bool value = (ang_touch_read(base, off) & mask) != 0;
++        if (value == set) {
++            return true;
++        }
++        delay(1);
++    }
++    return false;
++}
++
++/* -------------------------------------------------------------------------- */
++/* GPIO / pinmux                                                               */
++
++static void
++ang_touch_gpio_mode(unsigned pin, unsigned mode)
++{
++    uint32_t off = GPIO_MODE_OFF(pin);
++    uint32_t shift = GPIO_MODE_SHIFT(pin);
++    uint32_t value = ang_touch_read(g_touch.gpio, off);
++
++    value &= ~(0x0fu << shift);
++    value |= ((mode & 0x0fu) << shift);
++    ang_touch_write(g_touch.gpio, off, value);
++}
++
++static void
++ang_touch_gpio_direction(unsigned pin, bool output)
++{
++    uint32_t off = GPIO_BANK_OFF(pin, GPIO_DIR_BASE);
++    uint32_t bit = GPIO_BIT(pin);
++    uint32_t value = ang_touch_read(g_touch.gpio, off);
++
++    if (output) {
++        value |= bit;
++    } else {
++        value &= ~bit;
++    }
++    ang_touch_write(g_touch.gpio, off, value);
++}
++
++static void
++ang_touch_gpio_write(unsigned pin, bool high)
++{
++    uint32_t off = GPIO_BANK_OFF(pin, GPIO_DOUT_BASE);
++    uint32_t bit = GPIO_BIT(pin);
++    uint32_t value = ang_touch_read(g_touch.gpio, off);
++
++    if (high) {
++        value |= bit;
++    } else {
++        value &= ~bit;
++    }
++    ang_touch_write(g_touch.gpio, off, value);
++}
++
++static bool
++ang_touch_gpio_read(unsigned pin)
++{
++    uint32_t off = GPIO_BANK_OFF(pin, GPIO_DIN_BASE);
++    return (ang_touch_read(g_touch.gpio, off) & GPIO_BIT(pin)) != 0;
++}
++
++static void
++ang_touch_configure_pins(void)
++{
++    /* SPI3 mux 1: GPIO21 MI, 22 CSB, 23 MO, 24 CLK. */
++    ang_touch_gpio_mode(21, 1);
++    ang_touch_gpio_mode(22, 1);
++    ang_touch_gpio_mode(23, 1);
++    ang_touch_gpio_mode(24, 1);
++
++    /* IRQ remains a plain GPIO input; board DTS wires it to EINT13. */
++    ang_touch_gpio_mode(TOUCH_GPIO_IRQ, 0);
++    ang_touch_gpio_direction(TOUCH_GPIO_IRQ, false);
++
++    /* Preload the GPIO latch low, then select GPIO mode and drive output. */
++    ang_touch_gpio_write(TOUCH_GPIO_RESET, false);
++    ang_touch_gpio_mode(TOUCH_GPIO_RESET, 0);
++    ang_touch_gpio_direction(TOUCH_GPIO_RESET, true);
++}
++
++static void
++ang_touch_reset_pulse(void)
++{
++    ang_touch_gpio_write(TOUCH_GPIO_RESET, false);
++    ang_touch_wait_ms(1);
++    ang_touch_gpio_write(TOUCH_GPIO_RESET, true);
++    ang_touch_wait_ms(12);
++}
++
++/* -------------------------------------------------------------------------- */
++/* Clock and SPI controller setup                                              */
++
++static bool
++ang_touch_clock_init(void)
++{
++    uint32_t value;
++
++    /* spi_sel parent = syspll3_d2 (index 1), update bit 11. */
++    value = ang_touch_read(g_touch.topck, TOPCK_CLK_CFG_2);
++    value &= ~TOPCK_SPI_SEL_MASK;
++    value |= TOPCK_SPI_SEL_SYSPLL3_D2;
++    ang_touch_write(g_touch.topck, TOPCK_CLK_CFG_2, value);
++    ang_touch_write(g_touch.topck, TOPCK_CLK_CFG_UPDATE, TOPCK_UPDATE_SPI_SEL);
++
++    if (!ang_touch_wait_mask(g_touch.topck, TOPCK_CLK_CFG_UPDATE,
++            TOPCK_UPDATE_SPI_SEL, false, 1000)) {
++        printf("ANGELICAN TOUCH: SPI clock mux update timed out\n");
++        return false;
++    }
++
++    /* MediaTek IFR4 gate: set bit 10 for SPI3, then verify status. */
++    ang_touch_write(g_touch.infra, INFRA_IFR4_SET, INFRA_SPI3_GATE);
++    if (!ang_touch_wait_mask(g_touch.infra, INFRA_IFR4_STATUS,
++            INFRA_SPI3_GATE, true, 1000)) {
++        printf("ANGELICAN TOUCH: SPI3 clock gate did not enable (IFR4=%#x)\n",
++            ang_touch_read(g_touch.infra, INFRA_IFR4_STATUS));
++        return false;
++    }
++
++    return true;
++}
++
++static void
++ang_touch_spi_hw_reset(void)
++{
++    uint32_t cmd = ang_touch_read(g_touch.spi, SPI_CMD);
++
++    cmd &= ~(SPI_CMD_ACT | SPI_CMD_RESUME | SPI_CMD_TX_DMA | SPI_CMD_RX_DMA);
++    cmd |= SPI_CMD_RST;
++    ang_touch_write(g_touch.spi, SPI_CMD, cmd);
++    ang_touch_write(g_touch.spi, SPI_CMD, cmd & ~SPI_CMD_RST);
++}
++
++static bool
++ang_touch_spi_init(void)
++{
++    uint32_t div, sck_time, cs_time;
++    uint32_t cfg0, cfg1, cfg2, cmd;
++
++    /* Same divisor/timing calculation used by the MTK Linux SPI controller. */
++    div = (ANGELICAN_TOUCH_SPI_INPUT_HZ + ANGELICAN_TOUCH_SPI_HZ - 1u) /
++        ANGELICAN_TOUCH_SPI_HZ;
++    sck_time = (div + 1u) / 2u;
++    cs_time = sck_time * 2u;
++    if (sck_time == 0 || sck_time > 0xffffu || cs_time > 0xffffu) {
++        return false;
++    }
++
++    ang_touch_spi_hw_reset();
++
++    /* MT6765 uses enhanced timing: CFG2 carries SCK high/low; CFG0 CS setup/hold. */
++    cfg2 = ((sck_time - 1u) & 0xffffu) |
++        (((sck_time - 1u) & 0xffffu) << 16);
++    cfg0 = ((cs_time - 1u) & 0xffffu) |
++        (((cs_time - 1u) & 0xffffu) << 16);
++    cfg1 = ((cs_time - 1u) & 0xffu) |
++        ((ANGELICAN_TOUCH_SPI_MAX - 1u) << SPI_CFG1_PACKET_LEN_SHIFT);
++
++    ang_touch_write(g_touch.spi, SPI_CFG2, cfg2);
++    ang_touch_write(g_touch.spi, SPI_CFG0, cfg0);
++    ang_touch_write(g_touch.spi, SPI_CFG1, cfg1);
++    ang_touch_write(g_touch.spi, SPI_PAD_SEL, 0u);
++
++    /* Mode 0, active-low CS, MSB-first bytes, little-endian DMA words.
++     * Do not enable controller IRQs: transfers are bounded and polled. */
++    cmd = ang_touch_read(g_touch.spi, SPI_CMD);
++    cmd &= ~(SPI_CMD_CPHA | SPI_CMD_CPOL | SPI_CMD_CS_POL |
++        SPI_CMD_SAMPLE_SEL | SPI_CMD_DEASSERT | SPI_CMD_TX_ENDIAN |
++        SPI_CMD_RX_ENDIAN | SPI_CMD_FINISH_IE | SPI_CMD_PAUSE_IE |
++        SPI_CMD_TX_DMA | SPI_CMD_RX_DMA | SPI_CMD_ACT | SPI_CMD_RESUME);
++    cmd |= SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_PAUSE_EN;
++    ang_touch_write(g_touch.spi, SPI_CMD, cmd);
++
++    g_touch.spi_ready = true;
++    printf("ANGELICAN TOUCH: SPI3 configured mode0 %u Hz (div=%u)\n",
++        ANGELICAN_TOUCH_SPI_HZ, div);
++    return true;
++}
++
++/* One full-duplex MT6765 SPI DMA transaction.  The hardware's FIFO path is
++ * limited to 32 bytes; all FocalTech reads are larger, so always use DMA. */
++static int
++ang_touch_spi_transfer(const uint8_t *tx, uint8_t *rx, unsigned length)
++{
++    vm_offset_t tx_pa, rx_pa;
++    uint32_t cmd, cfg1;
++    bool complete = false;
++
++    if (!g_touch.spi_ready || tx == NULL || rx == NULL || length == 0 ||
++        length > ANGELICAN_TOUCH_SPI_MAX || length > 1024u) {
++        return EINVAL;
++    }
++
++    memcpy(g_touch_dma_tx, tx, length);
++    memset(g_touch_dma_rx, 0, length);
++
++    tx_pa = ml_vtophys((vm_offset_t)g_touch_dma_tx);
++    rx_pa = ml_vtophys((vm_offset_t)g_touch_dma_rx);
++    if (tx_pa == 0 || rx_pa == 0 ||
++        (uint64_t)tx_pa >= (1ull << 36) || (uint64_t)rx_pa >= (1ull << 36)) {
++        printf("ANGELICAN TOUCH: invalid DMA addresses tx=%#llx rx=%#llx\n",
++            (unsigned long long)tx_pa, (unsigned long long)rx_pa);
++        return EFAULT;
++    }
++
++    /* Clean TX and RX lines before DMA; invalidate RX again after DMA. */
++    flush_dcache((vm_offset_t)g_touch_dma_tx, length, FALSE);
++    flush_dcache((vm_offset_t)g_touch_dma_rx, length, FALSE);
++    flush_dcache((vm_offset_t)g_touch_dma_rx, length, TRUE);
++    __asm__ volatile("dsb sy" ::: "memory");
++
++    /* Equivalent of mtk_spi_set_cs(enable=true): leave paused state and reset. */
++    cmd = ang_touch_read(g_touch.spi, SPI_CMD);
++    cmd &= ~SPI_CMD_PAUSE_EN;
++    ang_touch_write(g_touch.spi, SPI_CMD, cmd);
++    ang_touch_spi_hw_reset();
++
++    /* Program MT6765's 36-bit DMA address extension and low address words. */
++    ang_touch_write(g_touch.spi, SPI_TX_SRC, (uint32_t)tx_pa);
++    ang_touch_write(g_touch.spi, SPI_RX_DST, (uint32_t)rx_pa);
++    ang_touch_write(g_touch.spi, SPI_TX_SRC_HI, (uint32_t)((uint64_t)tx_pa >> 32));
++    ang_touch_write(g_touch.spi, SPI_RX_DST_HI, (uint32_t)((uint64_t)rx_pa >> 32));
++
++    /* One packet; packet length is encoded as length - 1. */
++    cfg1 = ang_touch_read(g_touch.spi, SPI_CFG1);
++    cfg1 &= ~(SPI_CFG1_PACKET_LOOP_MASK | SPI_CFG1_PACKET_LEN_MASK);
++    cfg1 |= ((length - 1u) << SPI_CFG1_PACKET_LEN_SHIFT);
++    ang_touch_write(g_touch.spi, SPI_CFG1, cfg1);
++
++    cmd = ang_touch_read(g_touch.spi, SPI_CMD);
++    cmd &= ~(SPI_CMD_CPHA | SPI_CMD_CPOL | SPI_CMD_CS_POL |
++        SPI_CMD_SAMPLE_SEL | SPI_CMD_DEASSERT | SPI_CMD_TX_ENDIAN |
++        SPI_CMD_RX_ENDIAN | SPI_CMD_FINISH_IE | SPI_CMD_PAUSE_IE |
++        SPI_CMD_ACT | SPI_CMD_RESUME);
++    cmd |= SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_TX_DMA | SPI_CMD_RX_DMA;
++    ang_touch_write(g_touch.spi, SPI_CMD, cmd);
++
++    /* Start. ACT is self-cleared by the controller when the programmed DMA
++     * packet has completed; timeout recovery resets the SPI engine. */
++    ang_touch_write(g_touch.spi, SPI_CMD, cmd | SPI_CMD_ACT);
++    for (unsigned elapsed = 0; elapsed < 5000u; ++elapsed) {
++        if ((ang_touch_read(g_touch.spi, SPI_CMD) & SPI_CMD_ACT) == 0) {
++            complete = true;
++            break;
++        }
++        delay(1);
++    }
++
++    if (!complete) {
++        printf("ANGELICAN TOUCH: SPI DMA timeout CMD=%#x STATUS0=%#x\n",
++            ang_touch_read(g_touch.spi, SPI_CMD),
++            ang_touch_read(g_touch.spi, SPI_STATUS0));
++        ang_touch_spi_hw_reset();
++        cmd = ang_touch_read(g_touch.spi, SPI_CMD);
++        cmd &= ~(SPI_CMD_TX_DMA | SPI_CMD_RX_DMA | SPI_CMD_ACT | SPI_CMD_RESUME);
++        cmd |= SPI_CMD_PAUSE_EN;
++        ang_touch_write(g_touch.spi, SPI_CMD, cmd);
++        return ETIMEDOUT;
++    }
++
++    __asm__ volatile("dsb sy" ::: "memory");
++    flush_dcache((vm_offset_t)g_touch_dma_rx, length, TRUE);
++    memcpy(rx, g_touch_dma_rx, length);
++
++    /* Disable DMA and deassert CS.  The MTK Linux driver uses PAUSE_EN when
++     * deselecting a device; keep this behavior for the next command boundary. */
++    cmd = ang_touch_read(g_touch.spi, SPI_CMD);
++    cmd &= ~(SPI_CMD_TX_DMA | SPI_CMD_RX_DMA | SPI_CMD_ACT | SPI_CMD_RESUME);
++    cmd |= SPI_CMD_PAUSE_EN;
++    ang_touch_write(g_touch.spi, SPI_CMD, cmd);
++    ang_touch_delay_us(ANGELICAN_TOUCH_CS_HIGH_US);
++
++    return 0;
++}
++
++/* -------------------------------------------------------------------------- */
++/* FocalTech transaction framing                                                */
++
++static uint16_t
++ang_touch_crc_kermit(const uint8_t *data, unsigned length)
++{
++    uint16_t crc = 0xffffu;
++
++    for (unsigned i = 0; i < length; ++i) {
++        crc ^= data[i];
++        for (unsigned bit = 0; bit < 8; ++bit) {
++            if (crc & 1u) {
++                crc = (uint16_t)((crc >> 1) ^ 0x8408u);
++            } else {
++                crc >>= 1;
++            }
++        }
++    }
++    return crc;
++}
++
++static int
++ang_touch_spi_write(const uint8_t *writebuf, unsigned write_length)
++{
++    uint8_t tx[ANGELICAN_TOUCH_SPI_MAX];
++    uint8_t rx[ANGELICAN_TOUCH_SPI_MAX];
++    unsigned payload_length, wire_length;
++    int error = EIO;
++
++    if (writebuf == NULL || write_length == 0 || write_length > 100u) {
++        return EINVAL;
++    }
++
++    payload_length = write_length - 1u;
++    wire_length = FTS_SPI_HEADER + FTS_SPI_DUMMY + payload_length;
++    if (wire_length > sizeof(tx)) {
++        return EINVAL;
++    }
++
++    memset(tx, 0, wire_length);
++    tx[0] = writebuf[0];
++    tx[1] = FTS_SPI_WRITE;
++    tx[2] = (uint8_t)(payload_length >> 8);
++    tx[3] = (uint8_t)payload_length;
++    if (payload_length != 0) {
++        memcpy(tx + FTS_SPI_HEADER + FTS_SPI_DUMMY,
++            writebuf + 1, payload_length);
++    }
++
++    for (unsigned attempt = 0; attempt < ANGELICAN_TOUCH_RETRIES; ++attempt) {
++        error = ang_touch_spi_transfer(tx, rx, wire_length);
++        if (error == 0 && (rx[3] & 0xa0u) == 0) {
++            return 0;
++        }
++        if (error == 0) {
++            error = EIO;
++        }
++        ang_touch_delay_us(ANGELICAN_TOUCH_CS_HIGH_US);
++    }
++    return error;
++}
++
++static int
++ang_touch_spi_read(uint8_t command, uint8_t *data, unsigned data_length)
++{
++    uint8_t tx[ANGELICAN_TOUCH_SPI_MAX];
++    uint8_t rx[ANGELICAN_TOUCH_SPI_MAX];
++    unsigned data_offset = FTS_SPI_HEADER + FTS_SPI_DUMMY;
++    unsigned wire_length = data_offset + data_length + FTS_SPI_READ_TRAILER;
++    int error = EIO;
++
++    if (data == NULL || data_length == 0 || wire_length > sizeof(tx)) {
++        return EINVAL;
++    }
++
++    memset(tx, 0, wire_length);
++    tx[0] = command;
++    tx[1] = FTS_SPI_READ_CRC;
++    tx[2] = (uint8_t)(data_length >> 8);
++    tx[3] = (uint8_t)data_length;
++
++    for (unsigned attempt = 0; attempt < ANGELICAN_TOUCH_RETRIES; ++attempt) {
++        error = ang_touch_spi_transfer(tx, rx, wire_length);
++        if (error == 0 && (rx[3] & 0xa0u) == 0) {
++            uint16_t calculated = ang_touch_crc_kermit(rx + data_offset,
++                data_length);
++            uint16_t received = (uint16_t)rx[data_offset + data_length] |
++                ((uint16_t)rx[data_offset + data_length + 1u] << 8);
++            if (calculated == received) {
++                memcpy(data, rx + data_offset, data_length);
++                return 0;
++            }
++            error = EIO;
++        } else if (error == 0) {
++            error = EIO;
++        }
++        ang_touch_delay_us(ANGELICAN_TOUCH_CS_HIGH_US);
++    }
++
++    return error;
++}
++
++static int
++ang_touch_read_reg(uint8_t reg, uint8_t *value)
++{
++    return ang_touch_spi_read(reg, value, 1u);
++}
++
++/* -------------------------------------------------------------------------- */
++/* Device identification and reset                                             */
++
++static int
++ang_touch_read_boot_id(uint8_t *id_hi, uint8_t *id_lo)
++{
++    uint8_t start[2] = { FTS_CMD_START1, FTS_CMD_START2 };
++    uint8_t id[2] = { 0, 0 };
++    int error;
++
++    error = ang_touch_spi_write(start, sizeof(start));
++    if (error != 0) {
++        return error;
++    }
++    ang_touch_wait_ms(12);
++
++    error = ang_touch_spi_read(FTS_CMD_READ_ID, id, sizeof(id));
++    if (error != 0) {
++        return error;
++    }
++    if (id[0] == 0 || id[1] == 0) {
++        return ENODEV;
++    }
++    *id_hi = id[0];
++    *id_lo = id[1];
++    return 0;
++}
++
++static int
++ang_touch_identify(void)
++{
++    uint8_t id_hi = 0, id_lo = 0;
++    uint8_t app_hi = 0, app_lo = 0;
++    int error = ENODEV;
++
++    for (unsigned attempt = 0; attempt < ANGELICAN_TOUCH_RETRIES; ++attempt) {
++        ang_touch_reset_pulse();
++        error = ang_touch_read_boot_id(&id_hi, &id_lo);
++        if (error == 0 && id_hi == 0x86u &&
++            (id_lo == 0x32u || id_lo == 0xc2u)) {
++            break;
++        }
++        error = ENODEV;
++        ang_touch_wait_ms(10);
++    }
++
++    if (error != 0) {
++        printf("ANGELICAN TOUCH: FT8006S boot ID mismatch or SPI failure\n");
++        return error;
++    }
++
++    /* In the vendor mapping 0x86:0x32 is FT8006S_AA ROM ID and
++     * 0x86:0xC2 is its PB ID.  Application registers are diagnostic only. */
++    (void)ang_touch_read_reg(FTS_REG_CHIP_ID, &app_hi);
++    (void)ang_touch_read_reg(FTS_REG_CHIP_ID2, &app_lo);
++
++    g_touch.boot_id_hi = id_hi;
++    g_touch.boot_id_lo = id_lo;
++    g_touch.identified = true;
++    printf("ANGELICAN TOUCH: FT8006S_AA boot-id=%02x:%02x app-id=%02x:%02x\n",
++        id_hi, id_lo, app_hi, app_lo);
++    return 0;
++}
++
++/* -------------------------------------------------------------------------- */
++/* Contact reporting                                                           */
++
++static unsigned
++ang_touch_clamp_x(unsigned x)
++{
++    return (x >= ANGELICAN_TOUCH_WIDTH) ? (ANGELICAN_TOUCH_WIDTH - 1u) : x;
++}
++
++static unsigned
++ang_touch_clamp_y(unsigned y)
++{
++    return (y >= ANGELICAN_TOUCH_HEIGHT) ? (ANGELICAN_TOUCH_HEIGHT - 1u) : y;
++}
++
++static void
++ang_touch_release_all(void)
++{
++    uint32_t active = g_touch.active_mask;
++
++    for (unsigned id = 0; id < ANGELICAN_TOUCH_MAX; ++id) {
++        if (active & (1u << id)) {
++            angelican_hid_touch((int)id, 0,
++                g_touch.last_x[id], g_touch.last_y[id]);
++        }
++    }
++    g_touch.active_mask = 0;
++}
++
++static void
++ang_touch_commit_contacts(uint32_t new_mask,
++    const int *x, const int *y)
++{
++    uint32_t old_mask = g_touch.active_mask;
++
++    for (unsigned id = 0; id < ANGELICAN_TOUCH_MAX; ++id) {
++        uint32_t bit = 1u << id;
++        if (new_mask & bit) {
++            if (!(old_mask & bit) || x[id] != g_touch.last_x[id] ||
++                y[id] != g_touch.last_y[id]) {
++                angelican_hid_touch((int)id, 1, x[id], y[id]);
++            }
++            g_touch.last_x[id] = x[id];
++            g_touch.last_y[id] = y[id];
++        } else if (old_mask & bit) {
++            angelican_hid_touch((int)id, 0,
++                g_touch.last_x[id], g_touch.last_y[id]);
++        }
++    }
++
++    g_touch.active_mask = new_mask;
++}
++
++/* Decode the vendor 62-byte response payload:
++ *   [0] report status (high nibble 0x9)
++ *   [1] reported point count (low nibble)
++ *   [2..] ten 6-byte records (event/XH, XL, ID/YH, YL, pressure, area)
++ */
++static int
++ang_touch_decode_report(const uint8_t *frame, unsigned length)
++{
++    int x[ANGELICAN_TOUCH_MAX] = { 0 };
++    int y[ANGELICAN_TOUCH_MAX] = { 0 };
++    uint32_t mask = 0;
++    uint32_t seen = 0;
++    unsigned records = 0;
++    unsigned active = 0;
++    unsigned declared;
++
++    if (frame == NULL || length != ANGELICAN_TOUCH_FRAME_DATA ||
++        (frame[0] & FTS_STATUS_MASK) != FTS_STATUS_READY) {
++        return EIO;
++    }
++
++    declared = frame[1] & 0x0fu;
++    if (declared > ANGELICAN_TOUCH_MAX) {
++        return EIO;
++    }
++
++    /* A well-formed zero-contact frame means every contact is up. */
++    if (declared == 0) {
++        ang_touch_commit_contacts(0, x, y);
++        return 0;
++    }
++
++    for (unsigned slot = 0; slot < ANGELICAN_TOUCH_MAX; ++slot) {
++        const uint8_t *p = frame + 2u + (slot * FTS_RECORD_SIZE);
++        unsigned id = p[2] >> 4;
++        unsigned event = p[0] >> 6;
++        unsigned px, py;
++
++        if (id >= FTS_MAX_ID) {
++            break; /* 0xF is the unused-record sentinel in vendor reports. */
++        }
++        if (seen & (1u << id)) {
++            return EIO;
++        }
++        seen |= (1u << id);
++        ++records;
++
++        if (event != FTS_EVENT_DOWN && event != FTS_EVENT_UP &&
++            event != FTS_EVENT_CONTACT) {
++            return EIO;
++        }
++        if (event == FTS_EVENT_UP) {
++            continue;
++        }
++
++        px = ((unsigned)(p[0] & 0x0fu) << 8) | p[1];
++        py = ((unsigned)(p[2] & 0x0fu) << 8) | p[3];
++        px = ang_touch_clamp_x(px);
++        py = ang_touch_clamp_y(py);
++
++        mask |= (1u << id);
++        x[id] = (int)px;
++        y[id] = (int)py;
++        ++active;
++    }
++
++    /* The low nibble counts reported records, including UP records.  Some
++     * firmware revisions leave trailing slots as 0xF; reject impossible
++     * count overflow but do not require record count == active finger count. */
++    if (records > ANGELICAN_TOUCH_MAX || active > declared) {
++        return EIO;
++    }
++
++    ang_touch_commit_contacts(mask, x, y);
++    return 0;
++}
++
++static int
++ang_touch_read_report(void)
++{
++    uint8_t frame[ANGELICAN_TOUCH_FRAME_DATA];
++    int error = ang_touch_spi_read(FTS_CMD_READ_POINTS, frame, sizeof(frame));
++
++    if (error != 0) {
++        return error;
++    }
++    return ang_touch_decode_report(frame, sizeof(frame));
++}
++
++/* -------------------------------------------------------------------------- */
++/* Lifecycle and recovery                                                      */
++
++static bool
++ang_touch_map_registers(void)
++{
++    if (g_touch.spi == 0) {
++        g_touch.spi = ml_io_map(ANGELICAN_TOUCH_SPI_PA, ANGELICAN_TOUCH_SPI_SIZE);
++    }
++    if (g_touch.gpio == 0) {
++        g_touch.gpio = ml_io_map(ANGELICAN_TOUCH_GPIO_PA, ANGELICAN_TOUCH_GPIO_SIZE);
++    }
++    if (g_touch.topck == 0) {
++        g_touch.topck = ml_io_map(ANGELICAN_TOUCH_TOPCK_PA, ANGELICAN_TOUCH_TOPCK_SIZE);
++    }
++    if (g_touch.infra == 0) {
++        g_touch.infra = ml_io_map(ANGELICAN_TOUCH_INFRA_PA, ANGELICAN_TOUCH_INFRA_SIZE);
++    }
++
++    if (g_touch.spi == 0 || g_touch.gpio == 0 || g_touch.topck == 0 ||
++        g_touch.infra == 0) {
++        printf("ANGELICAN TOUCH: MMIO mapping failed\n");
++        return false;
++    }
++    return true;
++}
++
++static int
++ang_touch_hardware_start(void)
++{
++    if (!ang_touch_map_registers()) {
++        return ENXIO;
++    }
++
++    ang_touch_configure_pins();
++    if (!ang_touch_clock_init()) {
++        return EIO;
++    }
++    if (!ang_touch_spi_init()) {
++        return EIO;
++    }
++    if (ang_touch_identify() != 0) {
++        return ENODEV;
++    }
++    return 0;
++}
++
++static bool
++ang_touch_recover(void)
++{
++    int error;
++
++    ang_touch_release_all();
++    g_touch.identified = false;
++    g_touch.spi_ready = false;
++
++    /* Do not remap an existing mapping. Reinitialize pinmux, clocks, SPI and
++     * identify after reset; no firmware download is attempted. */
++    ang_touch_configure_pins();
++    if (!ang_touch_clock_init()) {
++        printf("ANGELICAN TOUCH: recovery clock setup failed\n");
++        return false;
++    }
++    if (!ang_touch_spi_init()) {
++        printf("ANGELICAN TOUCH: recovery SPI setup failed\n");
++        return false;
++    }
++    error = ang_touch_identify();
++    if (error != 0) {
++        printf("ANGELICAN TOUCH: recovery identify failed (%d)\n", error);
++        return false;
++    }
++    g_touch.consecutive_errors = 0;
++    g_touch.heartbeat_ticks = 0;
++    printf("ANGELICAN TOUCH: controller recovered\n");
++    return true;
++}
++
++static void
++angelican_touch_thread(void *arg, wait_result_t result)
++{
++    unsigned start_delay_ms = 5000u;
++    unsigned enabled = 1u;
++    int error;
++
++    (void)arg;
++    (void)result;
++
++    (void)PE_parse_boot_argn("angelicantouch", &enabled, sizeof(enabled));
++    if (enabled == 0u) {
++        printf("ANGELICAN TOUCH: disabled by boot-arg angelicantouch=0\n");
++        goto terminate;
++    }
++    (void)PE_parse_boot_argn("angelicantouchdelay", &start_delay_ms,
++        sizeof(start_delay_ms));
++    if (start_delay_ms > 60000u) {
++        start_delay_ms = 60000u;
++    }
++
++    printf("ANGELICAN TOUCH: starting in %u ms\n", start_delay_ms);
++    ang_touch_wait_ms(start_delay_ms);
++
++    for (;;) {
++        error = ang_touch_hardware_start();
++        if (error == 0) {
++            break;
++        }
++        printf("ANGELICAN TOUCH: hardware start failed (%d); retrying\n", error);
++        ang_touch_wait_ms(2000u);
++    }
++
++    printf("ANGELICAN TOUCH: online, 720x1600, 10 contacts, polling GPIO0\n");
++    for (;;) {
++        bool irq_asserted = !ang_touch_gpio_read(TOUCH_GPIO_IRQ);
++        bool poll = irq_asserted;
++
++        if (g_touch.active_mask != 0) {
++            ++g_touch.heartbeat_ticks;
++            if ((g_touch.heartbeat_ticks % ANGELICAN_TOUCH_HEARTBEAT) == 0u) {
++                poll = true; /* catches a lost edge while a finger is down */
++            }
++        } else {
++            g_touch.heartbeat_ticks = 0;
++        }
++
++        if (poll) {
++            error = ang_touch_read_report();
++            if (error != 0) {
++                ++g_touch.consecutive_errors;
++                if (g_touch.consecutive_errors == 1u ||
++                    (g_touch.consecutive_errors % 4u) == 0u) {
++                    printf("ANGELICAN TOUCH: report read/decode error %d (count=%u)\n",
++                        error, g_touch.consecutive_errors);
++                }
++                if (g_touch.consecutive_errors >= ANGELICAN_TOUCH_MAX_ERRORS) {
++                    printf("ANGELICAN TOUCH: repeated failures; resetting controller\n");
++                    if (!ang_touch_recover()) {
++                        g_touch.consecutive_errors = 0;
++                        printf("ANGELICAN TOUCH: offline; retrying initialization\n");
++                        do {
++                            ang_touch_wait_ms(2000u);
++                            error = ang_touch_hardware_start();
++                        } while (error != 0);
++                        printf("ANGELICAN TOUCH: back online\n");
++                    }
++                }
++            } else {
++                g_touch.consecutive_errors = 0;
++            }
++        }
++
++        ang_touch_wait_ms(ANGELICAN_TOUCH_POLL_MS);
++    }
++
++terminate:
++    (void)thread_terminate(current_thread());
++    thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++angelican_touch_init(void)
++{
++    thread_t thread = THREAD_NULL;
++    kern_return_t kr;
++
++    if (g_touch.started) {
++        return;
++    }
++    g_touch.started = true;
++
++    kr = kernel_thread_start(angelican_touch_thread, NULL, &thread);
++    if (kr == KERN_SUCCESS) {
++        thread_deallocate(thread);
++    } else {
++        g_touch.started = false;
++        printf("ANGELICAN TOUCH: kernel_thread_start failed (%d)\n", kr);
++    }
++}
++
++#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
+diff --git a/bsd/dev/angelican_touch.h b/bsd/dev/angelican_touch.h
+new file mode 100644
+index 0000000..d287f50
+--- /dev/null
++++ b/bsd/dev/angelican_touch.h
+@@ -0,0 +1,12 @@
++/*
++ * Angelican FT8006S touchscreen driver interface.
++ *
++ * One-time entry point.  The driver owns its persistent polling/recovery
++ * thread; there is deliberately no public start/stop pair.
++ */
++#ifndef _BSD_DEV_ANGELICAN_TOUCH_H_
++#define _BSD_DEV_ANGELICAN_TOUCH_H_
++
++void angelican_touch_init(void);
++
++#endif /* _BSD_DEV_ANGELICAN_TOUCH_H_ */
