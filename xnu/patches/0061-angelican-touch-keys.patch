@@ -12,7 +12,7 @@ index b133ca2..1a35e10 100644
  bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/angelican_emmc.c b/bsd/dev/angelican_emmc.c
-index 240c51b..97dbd4b 100644
+index 240c51b..4545eb1 100644
 --- a/bsd/dev/angelican_emmc.c
 +++ b/bsd/dev/angelican_emmc.c
 @@ -72,6 +72,8 @@ struct mmc_info {
@@ -24,18 +24,14 @@ index 240c51b..97dbd4b 100644
  
  /* ------------------------------------------------------------------------- */
  /* MT6765 / MT6357 addresses                                                  */
-@@ -1488,6 +1490,14 @@ angelican_emmc_init(void)
+@@ -1488,6 +1490,10 @@ angelican_emmc_init(void)
          wanted, (unsigned long long)angelican_emmc.first_lba,
          (unsigned long long)(angelican_emmc.nsectors * MMC_SECTOR_SIZE >> 20));
      lck_mtx_unlock(&angelican_emmc_lock);
 +
-+    error = angelican_touch_init();
-+    if (error != 0)
-+        printf("ANGELICAN TOUCH: init failed (%d)\n", error);
++    angelican_touch_init();
++    angelican_keys_init();
 +
-+    error = angelican_keys_init();
-+    if (error != 0)
-+        printf("ANGELICAN KEYS: init failed (%d)\n", error);
      return 0;
  }
  
@@ -749,7 +745,7 @@ index 0000000..485673c
 +#endif
 +#endif /* _BSD_DEV_ANGELICAN_KEYS_H_ */
 diff --git a/bsd/dev/angelican_sdcard.c b/bsd/dev/angelican_sdcard.c
-index 858328e..9c7ca30 100644
+index 858328e..c5ef16e 100644
 --- a/bsd/dev/angelican_sdcard.c
 +++ b/bsd/dev/angelican_sdcard.c
 @@ -70,6 +70,8 @@ struct mmc_info {
@@ -761,18 +757,14 @@ index 858328e..9c7ca30 100644
  
  /* ------------------------------------------------------------------------- */
  /* MT6765 / MT6357 addresses                                                  */
-@@ -1556,6 +1558,14 @@ static int angelican_sd_init(void)
+@@ -1556,6 +1558,10 @@ static int angelican_sd_init(void)
          wanted, (unsigned long long)angelican_sd_disk.first_lba,
          (unsigned long long)(angelican_sd_disk.nsectors * MMC_SECTOR_SIZE >> 20));
      lck_mtx_unlock(&angelican_sd_lock);
 +
-+    error = angelican_touch_init();
-+    if (error != 0)
-+        printf("ANGELICAN TOUCH: init failed (%d)\n", error);
++    angelican_touch_init();
++    angelican_keys_init();
 +
-+    error = angelican_keys_init();
-+    if (error != 0)
-+        printf("ANGELICAN KEYS: init failed (%d)\n", error);
      return 0;
  }
  
