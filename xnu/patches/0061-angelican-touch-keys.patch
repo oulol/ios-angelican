@@ -770,10 +770,10 @@ index 858328e..c5ef16e 100644
  
 diff --git a/bsd/dev/angelican_touch.c b/bsd/dev/angelican_touch.c
 new file mode 100644
-index 0000000..06c050c
+index 0000000..18fcd8f
 --- /dev/null
 +++ b/bsd/dev/angelican_touch.c
-@@ -0,0 +1,1024 @@
+@@ -0,0 +1,1015 @@
 +/*
 + * ANGELICAN — FocalTech FT8006S touchscreen driver
 + *
@@ -831,7 +831,7 @@ index 0000000..06c050c
 +/* These are exported by XNU's ARM64 machine layer. */
 +extern vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t size);
 +extern vm_offset_t ml_vtophys(vm_offset_t va);
-+extern void flush_dcache(vm_offset_t va, unsigned length, boolean_t invalidate);
++extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
 +extern kern_return_t thread_terminate(thread_t thread);
 +
 +/* -------------------------------------------------------------------------- */
@@ -1215,18 +1215,9 @@ index 0000000..06c050c
 +
 +    memcpy(g_touch_dma_tx, tx, length);
 +    memset(g_touch_dma_rx, 0, length);
-+
-+    printf("ANGELICAN TOUCH: TX VA = 0x%llx\n",
-+       (uint64_t)(uintptr_t)g_touch_dma_tx);
-+
-+    printf("ANGELICAN TOUCH: RX VA = 0x%llx\n",
-+        (uint64_t)(uintptr_t)g_touch_dma_rx);
-+
++    
 +    tx_pa = ml_vtophys((vm_offset_t)g_touch_dma_tx);
-+    printf("ANGELICAN TOUCH: TX PA = 0x%llx\n", (uint64_t)tx_pa);
-+
 +    rx_pa = ml_vtophys((vm_offset_t)g_touch_dma_rx);
-+    printf("ANGELICAN TOUCH: RX PA = 0x%llx\n", (uint64_t)rx_pa);
 +    if (tx_pa == 0 || rx_pa == 0 ||
 +        (uint64_t)tx_pa >= (1ull << 36) || (uint64_t)rx_pa >= (1ull << 36)) {
 +        printf("ANGELICAN TOUCH: invalid DMA addresses tx=%#llx rx=%#llx\n",
@@ -1237,7 +1228,7 @@ index 0000000..06c050c
 +    /* Clean TX and RX lines before DMA; invalidate RX again after DMA. */
 +    flush_dcache((vm_offset_t)g_touch_dma_tx, length, FALSE);
 +    flush_dcache((vm_offset_t)g_touch_dma_rx, length, FALSE);
-+    flush_dcache((vm_offset_t)g_touch_dma_rx, length, TRUE);
++
 +    __asm__ volatile("dsb sy" ::: "memory");
 +
 +    /* Equivalent of mtk_spi_set_cs(enable=true): leave paused state and reset. */
@@ -1290,7 +1281,7 @@ index 0000000..06c050c
 +    }
 +
 +    __asm__ volatile("dsb sy" ::: "memory");
-+    flush_dcache((vm_offset_t)g_touch_dma_rx, length, TRUE);
++    flush_dcache((vm_offset_t)g_touch_dma_rx, length, FALSE);
 +    memcpy(rx, g_touch_dma_rx, length);
 +
 +    /* Disable DMA and deassert CS.  The MTK Linux driver uses PAUSE_EN when
