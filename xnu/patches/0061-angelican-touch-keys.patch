@@ -770,10 +770,10 @@ index 858328e..c5ef16e 100644
  
 diff --git a/bsd/dev/angelican_touch.c b/bsd/dev/angelican_touch.c
 new file mode 100644
-index 0000000..2982e3a
+index 0000000..06c050c
 --- /dev/null
 +++ b/bsd/dev/angelican_touch.c
-@@ -0,0 +1,1015 @@
+@@ -0,0 +1,1024 @@
 +/*
 + * ANGELICAN — FocalTech FT8006S touchscreen driver
 + *
@@ -1216,8 +1216,17 @@ index 0000000..2982e3a
 +    memcpy(g_touch_dma_tx, tx, length);
 +    memset(g_touch_dma_rx, 0, length);
 +
++    printf("ANGELICAN TOUCH: TX VA = 0x%llx\n",
++       (uint64_t)(uintptr_t)g_touch_dma_tx);
++
++    printf("ANGELICAN TOUCH: RX VA = 0x%llx\n",
++        (uint64_t)(uintptr_t)g_touch_dma_rx);
++
 +    tx_pa = ml_vtophys((vm_offset_t)g_touch_dma_tx);
++    printf("ANGELICAN TOUCH: TX PA = 0x%llx\n", (uint64_t)tx_pa);
++
 +    rx_pa = ml_vtophys((vm_offset_t)g_touch_dma_rx);
++    printf("ANGELICAN TOUCH: RX PA = 0x%llx\n", (uint64_t)rx_pa);
 +    if (tx_pa == 0 || rx_pa == 0 ||
 +        (uint64_t)tx_pa >= (1ull << 36) || (uint64_t)rx_pa >= (1ull << 36)) {
 +        printf("ANGELICAN TOUCH: invalid DMA addresses tx=%#llx rx=%#llx\n",
