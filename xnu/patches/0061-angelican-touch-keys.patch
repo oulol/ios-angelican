@@ -770,7 +770,7 @@ index 858328e..c5ef16e 100644
  
 diff --git a/bsd/dev/angelican_touch.c b/bsd/dev/angelican_touch.c
 new file mode 100644
-index 0000000..7c80f5e
+index 0000000..7cada63
 --- /dev/null
 +++ b/bsd/dev/angelican_touch.c
 @@ -0,0 +1,1051 @@
@@ -857,8 +857,8 @@ index 0000000..7c80f5e
 +#define TOUCH_FINGERS       10u
 +#define TOUCH_POLL_MS       10u
 +#define TOUCH_MAX_ERRORS    8u
-+#define TOUCH_SCREEN_X      1079u
-+#define TOUCH_SCREEN_Y      2399u
++#define TOUCH_SCREEN_X      719u
++#define TOUCH_SCREEN_Y      1599u
 +
 +struct nvt_idmap {
 +	uint8_t id[6];

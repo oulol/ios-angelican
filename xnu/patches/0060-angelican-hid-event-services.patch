@@ -448,13 +448,13 @@ index 0000000..3673d3a
 +	if (finger < 0 || finger >= ANGELICAN_TOUCH_FINGERS) {
 +		return;
 +	}
-+	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
-+	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
++	x = x < 0 ? 0 : (x > 719 ? 719 : x);
++	y = y < 0 ? 0 : (y > 1599 ? 1599 : y);
 +
 +	IOLockLock(fLock);
 +	bool was = fDown[finger];
-+	IOFixed nx = (IOFixed)(((int64_t)x << 16) / 1080);
-+	IOFixed ny = (IOFixed)(((int64_t)y << 16) / 2400);
++	IOFixed nx = (IOFixed)(((int64_t)x << 16) / 720);
++	IOFixed ny = (IOFixed)(((int64_t)y << 16) / 1600);
 +	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
 +	if (was == down && !moved) {
 +		IOLockUnlock(fLock);
