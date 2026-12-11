@@ -1,8 +1,8 @@
 diff --git a/iokit/Kernel/arm/AngelicanFramebuffer.cpp b/iokit/Kernel/arm/AngelicanFramebuffer.cpp
-index c46696d..b332afb 100644
+index c46696d..74c81ca 100644
 --- a/iokit/Kernel/arm/AngelicanFramebuffer.cpp
 +++ b/iokit/Kernel/arm/AngelicanFramebuffer.cpp
-@@ -1,15 +1,14 @@
+@@ -1,33 +1,55 @@
  /*
   * Built-in IOMobileFramebuffer for ANGELICAN: the ABL's continuous-splash
 - * framebuffer (720x1600 a8r8g8b8 in RAM, the panel scans it out by
@@ -23,17 +23,25 @@ index c46696d..b332afb 100644
   *   3  GetLayerDefaultSurface [layer, ?] -> [IOSurface port name]
   *   4  SwapBegin -> [swap id]
   *   5  SwapEnd, struct 0x46c: +0x50 swap id, +0x54 IOSurface id per layer
-@@ -17,17 +16,33 @@
+  *      (4 layers), +0x64 rect a / +0xc4 rect b per layer (int x,y,w,h),
   *      +0x104 enabled layer mask
   *   6  SwapWait, 7 GetID, 8 GetDisplaySize -> [w, h], 18 IsMainDisplay,
-  *   28 GetDotPitch, 72 Enable/DisableNotifications [func, refcon, type, 0]
+- *   28 GetDotPitch, 72 Enable/DisableNotifications [func, refcon, type, 0]
 - * Everything else is accepted and logged once.
++ *   72 Enable/DisableNotifications [func, refcon, type, 0]
 + *   12 RequestPowerChange [state]: 0 means asleep, nonzero means awake.
 + *      Asleep is implemented as an ordinary brightness target of zero; the
 + *      panel remains in video mode and its bias rails remain powered. The
 + *      remembered user brightness is restored on the next nonzero state.
-+ *   73 SetBrightness [0..1023, optional fade duration in ms],
-+ *   74 GetBrightness -> [0..1023] (effective level; zero while asleep).
++ *   28, 29  Brightness pair (confirmed from the selector trace). Which of
++ *      the two is the setter and which is the getter is not known, so the
++ *      handler dispatches on argument shape:
++ *        - one or two scalar inputs:  SetBrightness [0..1023, extra scalar ignored].
++ *          Applied immediately; brightness changes are never faded.
++ *        - no scalar inputs, one scalar output: GetBrightness -> [0..1023]
++ *          (effective level; zero while asleep)
++ *      The old GetDotPitch selector (formerly 28) is gone: 28 is brightness.
++ *      Callers of the real dot-pitch selector fall into default and read 0.
   *
 - * SwapEnd copies the enabled layers' surfaces into the panel memory (no
 - * scaling, CPU copy). Vsync (notification type 5) is a 60 Hz timer that
@@ -66,7 +74,7 @@ index c46696d..b332afb 100644
   */
  #include "AngelicanSurface.h"
  
-@@ -44,6 +59,7 @@ extern "C" int angelican_console_muted;     /* osfmk/console/serial_console.c */
+@@ -44,6 +66,7 @@ extern "C" int angelican_console_muted;     /* osfmk/console/serial_console.c */
  #include <IOKit/system.h>
  #include <pexpert/pexpert.h>
  #include <kern/clock.h>
@@ -74,33 +82,35 @@ index c46696d..b332afb 100644
  #include <sys/proc.h>
  
  enum {
-@@ -53,8 +69,11 @@ enum {
+@@ -53,8 +76,11 @@ enum {
  	kAngelicanFBSwapWait                = 6,
  	kAngelicanFBGetID                   = 7,
  	kAngelicanFBGetDisplaySize          = 8,
 +	kAngelicanFBRequestPowerChange      = 12,
  	kAngelicanFBIsMainDisplay           = 18,
- 	kAngelicanFBGetDotPitch             = 28,
-+	kAngelicanFBSetBrightnessRequest    = 66,
-+	kAngelicanFBGetBrightnessRequest    = 67,
+-	kAngelicanFBGetDotPitch             = 28,
++	/* Brightness pair: setter/getter order unknown, resolved by arg shape. */
++	kAngelicanFBBrightnessA             = 28,
++	kAngelicanFBBrightnessB             = 29,
  	kAngelicanFBNotifications           = 72,
  };
  
-@@ -63,9 +82,63 @@ enum {
+@@ -63,9 +89,63 @@ enum {
  #define ANGELICAN_FB_NOTIFY_TYPES           8
  #define ANGELICAN_FB_NOTIFY_VSYNC           5
  #define ANGELICAN_FB_VSYNC_US               16667
+-#define ANGELICAN_FB_DOT_PITCH              269     /* ppi, 6.53" 720x1600 */
 +#define ANGELICAN_FB_BRIGHTNESS_MAX         1023
-+#define ANGELICAN_FB_BRIGHTNESS_FADE_MS     300
-+#define ANGELICAN_FB_MAX_FADE_MS            5000
++#define ANGELICAN_FB_BRIGHTNESS_DEFAULT     737
++#define ANGELICAN_FB_POWER_FADE_MS          300     /* only RequestPowerChange fades */
++#define ANGELICAN_FB_BRIGHTNESS_LOG_LIMIT   24
 +#define ANGELICAN_FB_DSI_PHYS               0x14014000
-+#define ANGELICAN_FB_PIO_PHYS               0x1000b000
++#define ANGELICAN_FB_PIO_PHYS               0x10005000  /* pinctrl (0x1000b000 is EINT) */
 +#define ANGELICAN_FB_DSI_MAP_SIZE           0x1000
 +#define ANGELICAN_FB_PIO_MAP_SIZE           0x1000
- #define ANGELICAN_FB_DOT_PITCH              269     /* ppi, 6.53" 720x1600 */
  #define ANGELICAN_FB_FORMAT_BGRA            0x42475241
  
-+/* MT6765 pinctrl register offsets relative to PIO at 0x1000b000. */
++/* MT6765 pinctrl register offsets relative to PIO at 0x10005000. */
 +#define ANGELICAN_FB_GPIO154_MODE           0x0430
 +#define ANGELICAN_FB_GPIO154_DIR            0x0040
 +#define ANGELICAN_FB_GPIO154_DOUT           0x0140
@@ -150,7 +160,7 @@ index c46696d..b332afb 100644
  class IOMobileFramebuffer : public IOService {
  	OSDeclareDefaultStructors(IOMobileFramebuffer);
  };
-@@ -80,8 +153,27 @@ class AppleCLCD : public IOMobileFramebuffer {
+@@ -80,8 +160,28 @@ class AppleCLCD : public IOMobileFramebuffer {
  	IOWorkLoop         *fWorkLoop;
  	IOTimerEventSource *fVsync;
  	uint64_t            fVsyncCount;
@@ -171,6 +181,7 @@ index c46696d..b332afb 100644
 +	bool                fBacklightErrorLogged;
  
  	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
++	IOReturn sendDCSOnce(uint8_t command, const uint8_t *parameters, uint8_t count);
 +	IOReturn sendDCS(uint8_t command, const uint8_t *parameters, uint8_t count);
 +	IOReturn setBacklightGPIO(bool enabled);
 +	IOReturn writePanelBrightness(uint32_t level);
@@ -178,11 +189,12 @@ index c46696d..b332afb 100644
  
  public:
  	uint64_t      fPhys;
-@@ -92,12 +184,17 @@ public:
+@@ -92,12 +192,18 @@ public:
  	IOLock       *fLock;            /* swaps and client list */
  	OSArray      *fClients;
  	uint32_t      fSwapID;
-+	uint32_t      fBrightnessRequest;
++	uint32_t      fBrightnessRequest;   /* current user request (may be 0) */
++	uint32_t      fBrightnessSaved;     /* last nonzero request; restored on wake */
 +	bool          fHasBrightnessRequest;
  	bool          fConsolePaused;
  
@@ -190,13 +202,13 @@ index c46696d..b332afb 100644
  	void addClient(IOMobileFramebufferUserClient *client);
  	void removeClient(IOMobileFramebufferUserClient *client);
  	void swap(const uint8_t *rec);
-+	IOReturn setBrightnessRequest(uint32_t level, uint32_t fadeDurationMs);
++	IOReturn setBrightnessRequest(uint32_t level);
 +	IOReturn getBrightnessRequest(uint32_t *level);
 +	IOReturn requestPowerChange(uint64_t state);
  };
  
  OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
-@@ -138,24 +235,62 @@ AppleCLCD::start(IOService *provider)
+@@ -138,24 +244,63 @@ AppleCLCD::start(IOService *provider)
  	fWidth = (uint32_t)video.v_width;
  	fHeight = (uint32_t)video.v_height;
  	fRowBytes = (uint32_t)video.v_rowBytes;
@@ -224,18 +236,19 @@ index c46696d..b332afb 100644
 +	fVsyncCount = 0;
 +	fSwapID = 0;
 +	fConsolePaused = false;
-+	fBrightnessCurrent = 737;
-+	fBrightnessFadeTarget = 737;
-+	fBrightnessFadeStart = 737;
++	fBrightnessCurrent = ANGELICAN_FB_BRIGHTNESS_DEFAULT;
++	fBrightnessFadeTarget = ANGELICAN_FB_BRIGHTNESS_DEFAULT;
++	fBrightnessFadeStart = ANGELICAN_FB_BRIGHTNESS_DEFAULT;
 +	fBrightnessFadeStep = 0;
 +	fBrightnessFadeSteps = 0;
-+	fFadeDurationMs = ANGELICAN_FB_BRIGHTNESS_FADE_MS;
++	fFadeDurationMs = 0;
 +	fBrightnessNeedsSync = true;
 +	fDisplayAsleep = false;
 +	fBacklightEnabled = true; /* preserve the ABL hand-off state */
 +	fLastBacklightError = kIOReturnSuccess;
 +	fBacklightErrorLogged = false;
-+	fBrightnessRequest = 737;
++	fBrightnessRequest = ANGELICAN_FB_BRIGHTNESS_DEFAULT;
++	fBrightnessSaved = ANGELICAN_FB_BRIGHTNESS_DEFAULT;
 +	fHasBrightnessRequest = true;
 +
  	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
@@ -263,7 +276,7 @@ index c46696d..b332afb 100644
  		return false;
  	}
  	fVsync->setTimeoutUS(ANGELICAN_FB_VSYNC_US);
-@@ -163,16 +298,459 @@ AppleCLCD::start(IOService *provider)
+@@ -163,16 +308,481 @@ AppleCLCD::start(IOService *provider)
  	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
  	setProperty("external", false);
  	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
@@ -331,6 +344,20 @@ index c46696d..b332afb 100644
 +IOReturn
 +AppleCLCD::sendDCS(uint8_t command, const uint8_t *parameters, uint8_t count)
 +{
++	IOReturn result = kIOReturnTimeout;
++
++	for (int attempt = 0; attempt < 3; attempt++) {
++		result = sendDCSOnce(command, parameters, count);
++		if (result != kIOReturnTimeout) {
++			break;
++		}
++	}
++	return result;
++}
++
++IOReturn
++AppleCLCD::sendDCSOnce(uint8_t command, const uint8_t *parameters, uint8_t count)
++{
 +	if (!fHardwareReady || fDsiRegisters == NULL) {
 +		return kIOReturnNotReady;
 +	}
@@ -350,18 +377,12 @@ index c46696d..b332afb 100644
 +		 * not the normal command queue at 0x200. DSI_VM_CMD_CON fields:
 +		 * [0] VM_CMD_EN, [1] LONG_PKT, [5] TS_VFP_EN, [15:8] DATA_ID,
 +		 * [23:16] DATA_0, [31:24] DATA_1.
++		 *
++		 * No INTSTA.BUSY idle wait here: the DSI streams continuously in
++		 * video mode, so BUSY never reads idle and the wait always timed
++		 * out. The command is sent in the VFP period and completes with
++		 * VM_CMD_DONE, which is cleared first (a stale one is left by LK).
 +		 */
-+		for (uint32_t i = 0; i < 25000; i++) {
-+			if (!(angelican_fb_read_reg(fDsiRegisters, kAngelicanDSIIntStatus) &
-+			    kAngelicanDSIBusyBit)) {
-+				break;
-+			}
-+			if (i == 24999) {
-+				return kIOReturnTimeout;
-+			}
-+			IODelay(2);
-+		}
-+
 +		uint32_t interruptEnable =
 +		    angelican_fb_read_reg(fDsiRegisters, kAngelicanDSIIntEnable);
 +		uint32_t commandControl =
@@ -517,28 +538,38 @@ index c46696d..b332afb 100644
 +	return sendDCS(0x51, parameters, 2);
 +}
 +
++/*
++ * Record a brightness request. State is tracked even when the DSI/PIO
++ * mapping failed (the hardware writes are skipped in serviceBacklight), so
++ * the framework never sees an error from a get/set round trip.
++ *
++ *  - Nonzero level: always remembered (also while asleep, so wake uses it).
++ *  - Zero while awake: honoured (applied immediately), but fBrightnessSaved keeps the
++ *    previous nonzero level so a later wake can restore it.
++ *  - Zero while asleep: ignored; the effective level is already zero.
++ */
 +IOReturn
-+AppleCLCD::setBrightnessRequest(uint32_t level, uint32_t fadeDurationMs)
++AppleCLCD::setBrightnessRequest(uint32_t level)
 +{
-+	if (level > ANGELICAN_FB_BRIGHTNESS_MAX ||
-+	    fadeDurationMs > ANGELICAN_FB_MAX_FADE_MS) {
++	if (level > ANGELICAN_FB_BRIGHTNESS_MAX) {
 +		return kIOReturnBadArgument;
-+	}
-+	if (!fHardwareReady) {
-+		return kIOReturnNotReady;
 +	}
 +
 +	IOLockLock(fLock);
-+	/* A framework zero sent as part of lock/sleep must not erase the wake level. */
-+	if (!(fDisplayAsleep && level == 0)) {
++	if (level != 0) {
++		fBrightnessSaved = level;
 +		fBrightnessRequest = level;
++		if (!fDisplayAsleep) {
++			fFadeDurationMs = 0;    /* brightness changes are immediate */
++		}
++	} else if (!fDisplayAsleep) {
++		fBrightnessRequest = 0;
++		fFadeDurationMs = 0;
 +	}
 +	fHasBrightnessRequest = true;
-+	fFadeDurationMs = fadeDurationMs;
-+	IOLockUnlock(fLock);
-+	IOLockLock(fLock);
 +	uint32_t remembered = fBrightnessRequest;
 +	IOLockUnlock(fLock);
++
 +	setProperty("backlight-requested-brightness", remembered, 32);
 +	return kIOReturnSuccess;
 +}
@@ -554,7 +585,7 @@ index c46696d..b332afb 100644
 +		IOLockUnlock(fLock);
 +		return kIOReturnNotReady;
 +	}
-+	*level = fDisplayAsleep ? 0 : fBrightnessRequest;
++	*level = fDisplayAsleep ? 0 : fBrightnessRequest;   /* effective level */
 +	IOLockUnlock(fLock);
 +	return kIOReturnSuccess;
 +}
@@ -562,22 +593,26 @@ index c46696d..b332afb 100644
 +IOReturn
 +AppleCLCD::requestPowerChange(uint64_t state)
 +{
-+	if (!fHardwareReady) {
-+		return kIOReturnNotReady;
-+	}
-+
 +	bool asleep = (state == 0);
++	uint32_t remembered;
++
 +	IOLockLock(fLock);
 +	if (fDisplayAsleep != asleep) {
 +		fDisplayAsleep = asleep;
-+		/* Sleep/wake uses the same ordinary fade path as brightness 0/nonzero. */
-+		fFadeDurationMs = ANGELICAN_FB_BRIGHTNESS_FADE_MS;
++		/* Sleep/wake fades to/from zero; SetBrightness never fades. */
++		fFadeDurationMs = ANGELICAN_FB_POWER_FADE_MS;   /* the only fading path */
++		if (!asleep && fBrightnessRequest == 0) {
++			/* A zero sent just before sleep must not leave us dark on wake. */
++			fBrightnessRequest = fBrightnessSaved;
++		}
 +	}
++	remembered = fBrightnessRequest;
 +	IOLockUnlock(fLock);
 +
 +	setProperty("display-power-state", asleep ? 0 : 1, 32);
 +	setProperty("display-asleep", asleep ? 1 : 0, 32);
-+	return kIOReturnSuccess;
++	setProperty("backlight-requested-brightness", remembered, 32);
++	return kIOReturnSuccess;   /* serviceBacklight() no-ops if hardware is absent */
 +}
 +
 +void
@@ -723,7 +758,7 @@ index c46696d..b332afb 100644
  	uint64_t now = mach_absolute_time();
  	uint64_t count = ++fb->fVsyncCount;
  	uint64_t values[6] = {
-@@ -224,6 +802,7 @@ static uint32_t angelican_fb_swaps_logged;
+@@ -224,6 +834,7 @@ static uint32_t angelican_fb_swaps_logged;
  void
  AppleCLCD::swap(const uint8_t *rec)
  {
@@ -731,7 +766,7 @@ index c46696d..b332afb 100644
  	uint32_t mask = get32(rec, 0x104);
  
  	if (!fConsolePaused) {
-@@ -298,6 +877,7 @@ AppleCLCD::swap(const uint8_t *rec)
+@@ -298,6 +909,7 @@ AppleCLCD::swap(const uint8_t *rec)
  		}
  		s->release();
  	}
@@ -739,7 +774,17 @@ index c46696d..b332afb 100644
  }
  
  bool
-@@ -392,7 +972,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -368,7 +980,8 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
+ 	    kIOUserNotifyOptionCanDrop);
+ }
+ 
+-static uint64_t angelican_fb_logged;        /* selectors already logged (< 64) */
++static uint64_t angelican_fb_logged[2];     /* selectors already logged (< 128) */
++static uint32_t angelican_fb_brightness_logged;
+ 
+ IOReturn
+ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+@@ -392,7 +1005,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		break;
  	case kAngelicanFBSwapEnd: {
  		uint8_t rec[ANGELICAN_FB_SWAP_REC_SIZE];
@@ -748,7 +793,7 @@ index c46696d..b332afb 100644
  		    args->structureInputSize < ANGELICAN_FB_SWAP_REC_SIZE) {
  			ret = kIOReturnBadArgument;
  			break;
-@@ -410,6 +990,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -410,13 +1023,55 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		out[1] = fFB->fHeight;
  		outCount = 2;
  		break;
@@ -758,39 +803,78 @@ index c46696d..b332afb 100644
 +			break;
 +		}
 +		ret = fFB->requestPowerChange(args->scalarInput[0]);
++		if (angelican_fb_brightness_logged < ANGELICAN_FB_BRIGHTNESS_LOG_LIMIT) {
++			angelican_fb_brightness_logged++;
++			IOLog("ANGELICAN FB: power change state %llu -> 0x%x\n",
++			    args->scalarInput[0], ret);
++		}
 +		break;
  	case kAngelicanFBIsMainDisplay:
  		out[0] = 1;
  		outCount = 1;
-@@ -418,6 +1005,31 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
- 		out[0] = ANGELICAN_FB_DOT_PITCH;
- 		outCount = 1;
  		break;
-+	case kAngelicanFBSetBrightnessRequest:
-+		if (args->scalarInputCount < 1 || args->scalarInputCount > 2 ||
-+		    args->scalarInput[0] > ANGELICAN_FB_BRIGHTNESS_MAX ||
-+		    (args->scalarInputCount == 2 &&
-+		    args->scalarInput[1] > ANGELICAN_FB_MAX_FADE_MS)) {
-+			ret = kIOReturnBadArgument;
-+			break;
+-	case kAngelicanFBGetDotPitch:
+-		out[0] = ANGELICAN_FB_DOT_PITCH;
+-		outCount = 1;
++	case kAngelicanFBBrightnessA:
++	case kAngelicanFBBrightnessB:
++		if (args->scalarInputCount >= 1) {
++			/* SetBrightness [level 0..1023, extra scalar ignored], immediate */
++			uint64_t level = args->scalarInput[0];
++			uint64_t extra = args->scalarInputCount >= 2 ? args->scalarInput[1] : 0;
++			if (level > ANGELICAN_FB_BRIGHTNESS_MAX) {
++				ret = kIOReturnBadArgument;
++			} else {
++				ret = fFB->setBrightnessRequest((uint32_t)level);
++			}
++			if (angelican_fb_brightness_logged < ANGELICAN_FB_BRIGHTNESS_LOG_LIMIT) {
++				angelican_fb_brightness_logged++;
++				IOLog("ANGELICAN FB: sel %u set level %llu (ignored extra %llu, %u scalars) -> 0x%x\n",
++				    selector, level, extra, args->scalarInputCount, ret);
++			}
++		} else {
++			/* GetBrightness -> [effective level 0..1023] */
++			uint32_t level = 0;
++			if (args->scalarOutputCount < 1) {
++				ret = kIOReturnBadArgument;
++				break;
++			}
++			ret = fFB->getBrightnessRequest(&level);
++			if (ret == kIOReturnSuccess) {
++				out[0] = level;
++				outCount = 1;
++			}
++			if (angelican_fb_brightness_logged < ANGELICAN_FB_BRIGHTNESS_LOG_LIMIT) {
++				angelican_fb_brightness_logged++;
++				IOLog("ANGELICAN FB: sel %u get -> %u (0x%x)\n", selector, level, ret);
++			}
 +		}
-+		ret = fFB->setBrightnessRequest((uint32_t)args->scalarInput[0],
-+		    args->scalarInputCount == 2 ? (uint32_t)args->scalarInput[1] :
-+		    ANGELICAN_FB_BRIGHTNESS_FADE_MS);
-+		break;
-+	case kAngelicanFBGetBrightnessRequest: {
-+		uint32_t level;
-+		if (args->scalarInputCount != 0 || args->scalarOutputCount < 1) {
-+			ret = kIOReturnBadArgument;
-+			break;
-+		}
-+		ret = fFB->getBrightnessRequest(&level);
-+		if (ret == kIOReturnSuccess) {
-+			out[0] = level;
-+			outCount = 1;
-+		}
-+		break;
-+	}
+ 		break;
  	case kAngelicanFBNotifications:
  		if (args->scalarInputCount >= 3 && args->scalarInput[2] < ANGELICAN_FB_NOTIFY_TYPES) {
- 			uint32_t type = (uint32_t)args->scalarInput[2];
+@@ -442,10 +1097,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
+ 		bzero(args->structureOutput, args->structureOutputSize);
+ 	}
+-	if (selector >= 64 || !(angelican_fb_logged & (1ULL << selector))) {
+-		if (selector < 64) {
+-			angelican_fb_logged |= 1ULL << selector;
+-		}
++
++	bool logIt = true;
++	if (selector < 128) {
++		uint64_t bit = 1ULL << (selector & 63);
++		logIt = !(angelican_fb_logged[selector >> 6] & bit);
++		angelican_fb_logged[selector >> 6] |= bit;
++	}
++	if (logIt) {
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+ 		IOLog("ANGELICAN FB: %s sel %u in %u/%u out %u/%u -> 0x%x\n", name, selector,
+@@ -454,4 +1113,4 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	}
+ 	return ret;
+ }
+-#endif /* ANGELICAN */
++#endif /* ANGELICAN */
+\ No newline at end of file
