@@ -1,0 +1,54 @@
+--- a/iokit/Kernel/arm/hid/AngelicanHID.cpp
++++ b/iokit/Kernel/arm/hid/AngelicanHID.cpp
+@@ -348,6 +348,14 @@
+  * absolute digitizers.
+  */
+ #define ANGELICAN_TOUCH_FINGERS 10
++/*
++ * Contacts that start this close to a panel edge (pixels, ~3 mm) carry
++ * kIOHIDDigitizerEventFromEdgeTip for their whole life, as Apple's touch
++ * firmware reports them. UIKit derives UITouch's edge type from that bit
++ * (_UIEventHIDTouchEdgeTypeForHIDEvent); without it there is no home or
++ * app-switcher gesture.
++ */
++#define ANGELICAN_TOUCH_EDGE_PX 48
+ class AngelicanHIDTouch : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(AngelicanHIDTouch);
+ public:
+@@ -361,5 +368,6 @@
+ 	IOLock *fLock;
+ 	bool fDown[ANGELICAN_TOUCH_FINGERS];
++	bool fEdge[ANGELICAN_TOUCH_FINGERS];
+ 	IOFixed fX[ANGELICAN_TOUCH_FINGERS];
+ 	IOFixed fY[ANGELICAN_TOUCH_FINGERS];
+ };
+@@ -462,6 +471,10 @@
+ 		IOLockUnlock(fLock);
+ 		return;
+ 	}
++	if (!was && down) {
++		fEdge[finger] = x < ANGELICAN_TOUCH_EDGE_PX || x > 719 - ANGELICAN_TOUCH_EDGE_PX ||
++		    y < ANGELICAN_TOUCH_EDGE_PX || y > 1599 - ANGELICAN_TOUCH_EDGE_PX;
++	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
+ 	if (!collection) {
+@@ -475,7 +488,7 @@
+ 		if (!child) {
+ 			continue;
+ 		}
+-		UInt32 mask = 0;
++		UInt32 mask = fEdge[i] ? kIOHIDDigitizerEventFromEdgeTip : 0;
+ 		if (i == finger) {
+ 			if (was != down) {
+ 				mask |= kIOHIDDigitizerEventTouch | kIOHIDDigitizerEventRange;
+@@ -518,7 +531,8 @@
+ 	IOLockUnlock(fLock);
+ 
+ 	if (was != down) {
+-		IOLog("ANGELICAN HID: touch %d %s at %d,%d\n", finger, down ? "down" : "up", x, y);
++		IOLog("ANGELICAN HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
++		    fEdge[finger] ? " edge" : "");
+ 	}
+ 	dispatchEvent(collection);
+ 	collection->release();
