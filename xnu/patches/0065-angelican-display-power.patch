@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/AngelicanFramebuffer.cpp b/iokit/Kernel/arm/AngelicanFramebuffer.cpp
-index c46696d..74c81ca 100644
+index c46696d..232354d 100644
 --- a/iokit/Kernel/arm/AngelicanFramebuffer.cpp
 +++ b/iokit/Kernel/arm/AngelicanFramebuffer.cpp
 @@ -1,33 +1,55 @@
@@ -74,15 +74,25 @@ index c46696d..74c81ca 100644
   */
  #include "AngelicanSurface.h"
  
-@@ -44,6 +66,7 @@ extern "C" int angelican_console_muted;     /* osfmk/console/serial_console.c */
+@@ -44,8 +66,17 @@ extern "C" int angelican_console_muted;     /* osfmk/console/serial_console.c */
  #include <IOKit/system.h>
  #include <pexpert/pexpert.h>
  #include <kern/clock.h>
 +#include <machine/machine_routines.h>
  #include <sys/proc.h>
  
++/*
++ * ml_io_map() is defined in osfmk/arm64 but not visible to IOKit sources
++ * through <machine/machine_routines.h> in this tree (it sits behind a
++ * kernel-private guard), so declare it here. Same signature as the
++ * definition; maps device physical memory with VM_WIMG_IO attributes.
++ */
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
  enum {
-@@ -53,8 +76,11 @@ enum {
+ 	kAngelicanFBGetLayerDefaultSurface  = 3,
+ 	kAngelicanFBSwapBegin               = 4,
+@@ -53,8 +84,11 @@ enum {
  	kAngelicanFBSwapWait                = 6,
  	kAngelicanFBGetID                   = 7,
  	kAngelicanFBGetDisplaySize          = 8,
@@ -95,7 +105,7 @@ index c46696d..74c81ca 100644
  	kAngelicanFBNotifications           = 72,
  };
  
-@@ -63,9 +89,63 @@ enum {
+@@ -63,9 +97,63 @@ enum {
  #define ANGELICAN_FB_NOTIFY_TYPES           8
  #define ANGELICAN_FB_NOTIFY_VSYNC           5
  #define ANGELICAN_FB_VSYNC_US               16667
@@ -160,7 +170,7 @@ index c46696d..74c81ca 100644
  class IOMobileFramebuffer : public IOService {
  	OSDeclareDefaultStructors(IOMobileFramebuffer);
  };
-@@ -80,8 +160,28 @@ class AppleCLCD : public IOMobileFramebuffer {
+@@ -80,8 +168,28 @@ class AppleCLCD : public IOMobileFramebuffer {
  	IOWorkLoop         *fWorkLoop;
  	IOTimerEventSource *fVsync;
  	uint64_t            fVsyncCount;
@@ -189,7 +199,7 @@ index c46696d..74c81ca 100644
  
  public:
  	uint64_t      fPhys;
-@@ -92,12 +192,18 @@ public:
+@@ -92,12 +200,18 @@ public:
  	IOLock       *fLock;            /* swaps and client list */
  	OSArray      *fClients;
  	uint32_t      fSwapID;
@@ -208,7 +218,7 @@ index c46696d..74c81ca 100644
  };
  
  OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
-@@ -138,24 +244,63 @@ AppleCLCD::start(IOService *provider)
+@@ -138,24 +252,63 @@ AppleCLCD::start(IOService *provider)
  	fWidth = (uint32_t)video.v_width;
  	fHeight = (uint32_t)video.v_height;
  	fRowBytes = (uint32_t)video.v_rowBytes;
@@ -276,7 +286,7 @@ index c46696d..74c81ca 100644
  		return false;
  	}
  	fVsync->setTimeoutUS(ANGELICAN_FB_VSYNC_US);
-@@ -163,16 +308,481 @@ AppleCLCD::start(IOService *provider)
+@@ -163,16 +316,481 @@ AppleCLCD::start(IOService *provider)
  	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
  	setProperty("external", false);
  	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
@@ -758,7 +768,7 @@ index c46696d..74c81ca 100644
  	uint64_t now = mach_absolute_time();
  	uint64_t count = ++fb->fVsyncCount;
  	uint64_t values[6] = {
-@@ -224,6 +834,7 @@ static uint32_t angelican_fb_swaps_logged;
+@@ -224,6 +842,7 @@ static uint32_t angelican_fb_swaps_logged;
  void
  AppleCLCD::swap(const uint8_t *rec)
  {
@@ -766,7 +776,7 @@ index c46696d..74c81ca 100644
  	uint32_t mask = get32(rec, 0x104);
  
  	if (!fConsolePaused) {
-@@ -298,6 +909,7 @@ AppleCLCD::swap(const uint8_t *rec)
+@@ -298,6 +917,7 @@ AppleCLCD::swap(const uint8_t *rec)
  		}
  		s->release();
  	}
@@ -774,7 +784,7 @@ index c46696d..74c81ca 100644
  }
  
  bool
-@@ -368,7 +980,8 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
+@@ -368,7 +988,8 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
  	    kIOUserNotifyOptionCanDrop);
  }
  
@@ -784,7 +794,7 @@ index c46696d..74c81ca 100644
  
  IOReturn
  IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
-@@ -392,7 +1005,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -392,7 +1013,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		break;
  	case kAngelicanFBSwapEnd: {
  		uint8_t rec[ANGELICAN_FB_SWAP_REC_SIZE];
@@ -793,7 +803,7 @@ index c46696d..74c81ca 100644
  		    args->structureInputSize < ANGELICAN_FB_SWAP_REC_SIZE) {
  			ret = kIOReturnBadArgument;
  			break;
-@@ -410,13 +1023,55 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -410,13 +1031,55 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		out[1] = fFB->fHeight;
  		outCount = 2;
  		break;
@@ -852,7 +862,7 @@ index c46696d..74c81ca 100644
  		break;
  	case kAngelicanFBNotifications:
  		if (args->scalarInputCount >= 3 && args->scalarInput[2] < ANGELICAN_FB_NOTIFY_TYPES) {
-@@ -442,10 +1097,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -442,10 +1105,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
  		bzero(args->structureOutput, args->structureOutputSize);
  	}
@@ -871,10 +881,3 @@ index c46696d..74c81ca 100644
  		char name[32];
  		proc_selfname(name, sizeof(name));
  		IOLog("ANGELICAN FB: %s sel %u in %u/%u out %u/%u -> 0x%x\n", name, selector,
-@@ -454,4 +1113,4 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
- 	}
- 	return ret;
- }
--#endif /* ANGELICAN */
-+#endif /* ANGELICAN */
-\ No newline at end of file
