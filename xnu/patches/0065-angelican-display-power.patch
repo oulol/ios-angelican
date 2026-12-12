@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/AngelicanFramebuffer.cpp b/iokit/Kernel/arm/AngelicanFramebuffer.cpp
-index c46696d..232354d 100644
+index c46696d..2468727 100644
 --- a/iokit/Kernel/arm/AngelicanFramebuffer.cpp
 +++ b/iokit/Kernel/arm/AngelicanFramebuffer.cpp
 @@ -1,33 +1,55 @@
@@ -290,7 +290,7 @@ index c46696d..232354d 100644
  	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
  	setProperty("external", false);
  	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
-+	setProperty("backlight-max-brightness", ANGELICAN_FB_BRIGHTNESS_MAX, 32);
++	setProperty("backlight-max-brightness", (uint64_t)ANGELICAN_FB_BRIGHTNESS_MAX, 32);
 +	setProperty("backlight-control",
 +	    fHardwareReady ? "mt6765-dsi0-dcs51-gpio154" : "unavailable");
 +#if ANGELICAN_FB_PANEL_PROFILE == ANGELICAN_FB_PANEL_NT36525B
@@ -300,11 +300,11 @@ index c46696d..232354d 100644
 +#elif ANGELICAN_FB_PANEL_PROFILE == ANGELICAN_FB_PANEL_FT8006S
 +	setProperty("backlight-panel-profile", "ft8006s-2047");
 +#endif
-+	setProperty("backlight-current-brightness", fBrightnessCurrent, 32);
-+	setProperty("backlight-requested-brightness", fBrightnessRequest, 32);
-+	setProperty("backlight-last-error", (uint32_t)kIOReturnSuccess, 32);
-+	setProperty("display-power-state", 1, 32);
-+	setProperty("display-asleep", 0, 32);
++	setProperty("backlight-current-brightness", (uint64_t)fBrightnessCurrent, 32);
++	setProperty("backlight-requested-brightness", (uint64_t)fBrightnessRequest, 32);
++	setProperty("backlight-last-error", (uint64_t)kIOReturnSuccess, 32);
++	setProperty("display-power-state", (uint64_t)1, 32);
++	setProperty("display-asleep", (uint64_t)0, 32);
  	registerService();
  	IOLog("ANGELICAN FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
  	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
@@ -580,7 +580,7 @@ index c46696d..232354d 100644
 +	uint32_t remembered = fBrightnessRequest;
 +	IOLockUnlock(fLock);
 +
-+	setProperty("backlight-requested-brightness", remembered, 32);
++	setProperty("backlight-requested-brightness", (uint64_t)remembered, 32);
 +	return kIOReturnSuccess;
 +}
 +
@@ -619,9 +619,9 @@ index c46696d..232354d 100644
 +	remembered = fBrightnessRequest;
 +	IOLockUnlock(fLock);
 +
-+	setProperty("display-power-state", asleep ? 0 : 1, 32);
-+	setProperty("display-asleep", asleep ? 1 : 0, 32);
-+	setProperty("backlight-requested-brightness", remembered, 32);
++	setProperty("display-power-state", (uint64_t)(asleep ? 0 : 1), 32);
++	setProperty("display-asleep", (uint64_t)(asleep ? 1 : 0), 32);
++	setProperty("backlight-requested-brightness", (uint64_t)remembered, 32);
 +	return kIOReturnSuccess;   /* serviceBacklight() no-ops if hardware is absent */
 +}
 +
@@ -704,7 +704,7 @@ index c46696d..232354d 100644
 +				fBrightnessFadeStep = step;
 +				fBrightnessNeedsSync = false;
 +				IOLockUnlock(fLock);
-+				setProperty("backlight-current-brightness", next, 32);
++				setProperty("backlight-current-brightness", (uint64_t)next, 32);
 +			}
 +		} else if (result == kIOReturnSuccess && next == current) {
 +			IOLockLock(fLock);
@@ -722,7 +722,7 @@ index c46696d..232354d 100644
 +				fBrightnessNeedsSync = false;
 +				backlightEnabled = fBacklightEnabled;
 +				IOLockUnlock(fLock);
-+				setProperty("backlight-current-brightness", 0, 32);
++				setProperty("backlight-current-brightness", (uint64_t)0, 32);
 +				needDisable = backlightEnabled;
 +			}
 +		} else if (next == current) {
@@ -753,8 +753,8 @@ index c46696d..232354d 100644
 +	uint32_t actual = fBrightnessCurrent;
 +	IOLockUnlock(fLock);
 +
-+	setProperty("backlight-last-error", (uint32_t)result, 32);
-+	setProperty("backlight-current-brightness", actual, 32);
++	setProperty("backlight-last-error", (uint64_t)(uint32_t)result, 32);
++	setProperty("backlight-current-brightness", (uint64_t)actual, 32);
 +	if (logError) {
 +		IOLog("ANGELICAN FB: backlight operation failed (0x%x)\n", result);
 +	}
@@ -881,3 +881,10 @@ index c46696d..232354d 100644
  		char name[32];
  		proc_selfname(name, sizeof(name));
  		IOLog("ANGELICAN FB: %s sel %u in %u/%u out %u/%u -> 0x%x\n", name, selector,
+@@ -454,4 +1121,4 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	}
+ 	return ret;
+ }
+-#endif /* ANGELICAN */
++#endif /* ANGELICAN */
+\ No newline at end of file
