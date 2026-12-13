@@ -1,0 +1,548 @@
+diff --git a/iokit/Kernel/arm/AngelicanFramebuffer.cpp b/iokit/Kernel/arm/AngelicanFramebuffer.cpp
+index 2468727..31f3c46 100644
+--- a/iokit/Kernel/arm/AngelicanFramebuffer.cpp
++++ b/iokit/Kernel/arm/AngelicanFramebuffer.cpp
+@@ -92,6 +92,23 @@ enum {
+ 	kAngelicanFBNotifications           = 72,
+ };
+ 
++#define ANGELICAN_FB_LARB_PHYS             0x14003000ULL
++#define ANGELICAN_FB_LARB_NONSEC_CON(port) (0x380U + ((port) * 4U))
++
++#define ANGELICAN_FB_OVL0_PHYS             0x1400B000ULL
++#define ANGELICAN_FB_OVL0_2L_PHYS          0x1400C000ULL
++#define ANGELICAN_FB_RDMA0_PHYS            0x1400D000ULL
++
++#define ANGELICAN_FB_OVL_EN                0x00CU
++#define ANGELICAN_FB_OVL_SRC_CON           0x02CU
++#define ANGELICAN_FB_OVL_L0_ADDR           0xF40U
++#define ANGELICAN_FB_OVL_LAYER_STRIDE      0x020U
++
++#define ANGELICAN_FB_RDMA_GLOBAL_CON       0x010U
++#define ANGELICAN_FB_RDMA_MEM_START_ADDR   0xF00U
++
++#define ANGELICAN_FB_M4U_ENABLE            (1U << 0)
++
+ #define ANGELICAN_FB_SWAP_REC_SIZE          0x46c
+ #define ANGELICAN_FB_LAYERS                 4
+ #define ANGELICAN_FB_NOTIFY_TYPES           8
+@@ -184,6 +201,22 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 	IOReturn            fLastBacklightError;
+ 	bool                fBacklightErrorLogged;
+ 
++	volatile uint32_t *fLarbRegisters;
++	volatile uint32_t *fOvl0Registers;
++	volatile uint32_t *fOvl0_2LRegisters;
++	volatile uint32_t *fRdma0Registers;
++
++	bool fScanoutReady;
++	bool fCpuCopy;
++
++	/* Currently redirected scanout source. */
++	volatile uint32_t *fScanoutAddressRegister;
++	uint32_t fScanoutOriginalAddress;
++	uint32_t fScanoutCurrentAddress;
++
++	/* Retain the surface for as long as display hardware uses it. */
++	AngelicanSurface *fScanoutSurface;
++
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
+ 	IOReturn sendDCSOnce(uint8_t command, const uint8_t *parameters, uint8_t count);
+ 	IOReturn sendDCS(uint8_t command, const uint8_t *parameters, uint8_t count);
+@@ -212,6 +245,15 @@ public:
+ 	IOReturn setBrightnessRequest(uint32_t level);
+ 	IOReturn getBrightnessRequest(uint32_t *level);
+ 	IOReturn requestPowerChange(uint64_t state);
++
++	bool tryZeroCopy(const uint8_t *rec, uint32_t mask);
++	bool patchScanout(AngelicanSurface *surface,
++		volatile uint32_t *addressRegister,
++		unsigned int layer,
++		unsigned int m4uPort,
++		const char *engineName);
++
++	void restoreScanout();
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -337,6 +379,47 @@ AppleCLCD::start(IOService *provider)
+ 	if (!fHardwareReady) {
+ 		IOLog("ANGELICAN FB: MT6765 DSI/PIO mapping unavailable; brightness control disabled\n");
+ 	}
++
++	fLarbRegisters = (volatile uint32_t *)ml_io_map(
++    ANGELICAN_FB_LARB_PHYS, 0x1000);
++
++	fOvl0Registers = (volatile uint32_t *)ml_io_map(
++		ANGELICAN_FB_OVL0_PHYS, 0x1000);
++
++	fOvl0_2LRegisters = (volatile uint32_t *)ml_io_map(
++		ANGELICAN_FB_OVL0_2L_PHYS, 0x1000);
++
++	fRdma0Registers = (volatile uint32_t *)ml_io_map(
++		ANGELICAN_FB_RDMA0_PHYS, 0x1000);
++
++	fScanoutReady =
++		fLarbRegisters != NULL &&
++		fOvl0Registers != NULL &&
++		fOvl0_2LRegisters != NULL &&
++		fRdma0Registers != NULL;
++
++	fScanoutAddressRegister = NULL;
++	fScanoutOriginalAddress = 0;
++	fScanoutCurrentAddress = 0;
++	fScanoutSurface = NULL;
++
++	/*
++	* Default: attempt direct scanout.
++	*
++	* angelicanfb_cpucopy=1 forces the original memcpy implementation.
++	*/
++	int forceCpuCopy = 0;
++
++	PE_parse_boot_argn(
++		"angelicanfb_cpucopy",
++		&forceCpuCopy,
++		sizeof(forceCpuCopy));
++
++	fCpuCopy = forceCpuCopy != 0;
++
++	IOLog("ANGELICAN FB: direct scanout %s, register mapping %s\n",
++		fCpuCopy ? "disabled (CPU copy)" : "enabled",
++		fScanoutReady ? "ready" : "unavailable");
+ 	return true;
+ }
+ 
+@@ -836,6 +919,396 @@ get32(const uint8_t *p, uint32_t off)
+ 	return v;
+ }
+ 
++/*
++ * Obtain a directly usable physical address for a complete surface.
++ *
++ * The scanout hardware is configured for one linear physical range.
++ * Fragmented allocations are rejected rather than silently displaying
++ * unrelated physical memory.
++ */
++static bool
++angelican_fb_surface_physical(
++    AngelicanSurface *s,
++    uint32_t *physicalAddress)
++{
++    IOByteCount offset;
++    IOByteCount remaining;
++    IOByteCount segmentLength;
++
++    uint64_t firstPA = 0;
++    uint64_t expectedPA = 0;
++    uint64_t required;
++
++    IOReturn result;
++    IOReturn completeResult;
++
++    if (s == NULL || physicalAddress == NULL || s->memory == NULL) {
++        return false;
++    }
++
++    if (s->width == 0 || s->height == 0 ||
++        s->bytesPerElement != 4 ||
++        s->elementWidth != 1 ||
++        s->elementHeight != 1 ||
++        s->bytesPerRow < s->width * 4U) {
++        return false;
++    }
++
++    required = (uint64_t)s->bytesPerRow * s->height;
++
++    if (required == 0 || required > 0xffffffffULL) {
++        return false;
++    }
++
++    if ((uint64_t)s->offset + required > s->memory->getLength()) {
++        return false;
++    }
++
++    /*
++     * Prepare for device reads. This also keeps the physical backing
++     * stable while its segments are examined.
++     */
++    result = s->memory->prepare(kIODirectionIn);
++    if (result != kIOReturnSuccess) {
++        return false;
++    }
++
++    offset = s->offset;
++    remaining = (IOByteCount)required;
++
++    while (remaining != 0) {
++        segmentLength = 0;
++
++        uint64_t pa = s->memory->getPhysicalSegment(
++            offset,
++            &segmentLength,
++            kIOMemoryMapperNone);
++
++        if (pa == 0 || segmentLength == 0) {
++            remaining = 0;
++            firstPA = 0;
++            break;
++        }
++
++        if (firstPA == 0) {
++            firstPA = pa;
++        } else if (pa != expectedPA) {
++            firstPA = 0;
++            break;
++        }
++
++        IOByteCount consumed =
++            segmentLength < remaining ? segmentLength : remaining;
++
++        expectedPA = pa + consumed;
++        offset += consumed;
++        remaining -= consumed;
++    }
++
++    /*
++     * Ensure CPU writes to the IOSurface reach RAM before the display
++     * engine starts reading it.
++     */
++    if (firstPA != 0) {
++        result = s->memory->performOperation(
++            kIOMemoryIncoherentIOFlush,
++            s->offset,
++            (IOByteCount)required);
++    } else {
++        result = kIOReturnVMError;
++    }
++
++    completeResult = s->memory->complete(kIODirectionIn);
++
++    if (result != kIOReturnSuccess ||
++        completeResult != kIOReturnSuccess ||
++        firstPA == 0 ||
++        firstPA > 0xffffffffULL ||
++        firstPA + required > 0x100000000ULL) {
++        return false;
++    }
++
++    *physicalAddress = (uint32_t)firstPA;
++    return true;
++}
++
++/*
++ * Restore the original hardware address and release the previously
++ * redirected IOSurface.
++ */
++void
++AppleCLCD::restoreScanout()
++{
++    if (fScanoutAddressRegister != NULL) {
++        *fScanoutAddressRegister = fScanoutOriginalAddress;
++        OSSynchronizeIO();
++    }
++
++    fScanoutAddressRegister = NULL;
++    fScanoutOriginalAddress = 0;
++    fScanoutCurrentAddress = 0;
++
++    OSSafeReleaseNULL(fScanoutSurface);
++}
++
++
++/*
++ * Patch one scanout engine.
++ *
++ * Exactly follows the test:
++ *  - check the corresponding LARB non-secure control register;
++ *  - skip if M4U translation is enabled;
++ *  - replace the source address with the physical IOSurface address;
++ *  - verify register readback.
++ */
++bool
++AppleCLCD::patchScanout(
++    AngelicanSurface *surface,
++    volatile uint32_t *addressRegister,
++    unsigned int layer,
++    unsigned int m4uPort,
++    const char *engineName)
++{
++    uint32_t larbCtrl;
++    uint32_t physicalAddress;
++    uint32_t oldAddress;
++    bool newRegister;
++
++    if (!fScanoutReady || surface == NULL ||
++        addressRegister == NULL) {
++        return false;
++    }
++
++    larbCtrl = fLarbRegisters[
++        ANGELICAN_FB_LARB_NONSEC_CON(m4uPort) / 4];
++
++    if (larbCtrl & ANGELICAN_FB_M4U_ENABLE) {
++        return false;
++    }
++
++    /*
++     * The test only replaces the address. It doesn't reconfigure
++     * the source geometry, pitch, or pixel format.
++     */
++    if (surface->width != fWidth || surface->height != fHeight) {
++        return false;
++    }
++
++    if (!angelican_fb_surface_physical(surface, &physicalAddress)) {
++        return false;
++    }
++
++    newRegister = fScanoutAddressRegister != addressRegister;
++
++    if (newRegister) {
++        restoreScanout();
++
++        fScanoutAddressRegister = addressRegister;
++        fScanoutOriginalAddress = *addressRegister;
++    }
++
++    oldAddress = *addressRegister;
++
++    *addressRegister = physicalAddress;
++    OSSynchronizeIO();
++
++    if (*addressRegister != physicalAddress) {
++        IOLog("ANGELICAN FB: %s layer %u address write failed\n",
++            engineName, layer);
++
++        *addressRegister = oldAddress;
++        OSSynchronizeIO();
++
++        if (newRegister) {
++            fScanoutAddressRegister = NULL;
++            fScanoutOriginalAddress = 0;
++        }
++
++        return false;
++    }
++
++    bool changed =
++        newRegister ||
++        fScanoutCurrentAddress != physicalAddress ||
++        fScanoutSurface != surface;
++
++    if (fScanoutSurface != surface) {
++        surface->retain();
++
++        AngelicanSurface *oldSurface = fScanoutSurface;
++        fScanoutSurface = surface;
++
++        OSSafeReleaseNULL(oldSurface);
++    }
++
++    fScanoutCurrentAddress = physicalAddress;
++
++    if (changed) {
++        IOLog("ANGELICAN FB: %s layer %u -> PA 0x%08x surface %u\n",
++            engineName, layer, physicalAddress, surface->id);
++    }
++
++    return true;
++}
++
++
++bool
++AppleCLCD::tryZeroCopy(const uint8_t *rec, uint32_t mask)
++{
++    uint32_t enable;
++    uint32_t sourceControl;
++    uint32_t rdmaGlobal;
++    uint32_t id;
++
++    unsigned int layer;
++
++    AngelicanSurface *s;
++    volatile uint32_t *addressRegister;
++
++    if (!fScanoutReady) {
++        return false;
++    }
++
++    /*
++     * OVL0_2L
++     *
++     * LARB port 1.
++     */
++    enable = fOvl0_2LRegisters[
++        ANGELICAN_FB_OVL_EN / 4];
++
++    sourceControl = fOvl0_2LRegisters[
++        ANGELICAN_FB_OVL_SRC_CON / 4];
++
++    if (enable & 1U) {
++        for (layer = 0; layer < 2; layer++) {
++            if (!(sourceControl & (1U << layer))) {
++                continue;
++            }
++
++            if (!(mask & (1U << layer))) {
++                continue;
++            }
++
++            id = get32(rec, 0x54 + 4 * layer);
++            if (id == 0) {
++                continue;
++            }
++
++            s = angelican_surface_copy(id);
++            if (s == NULL) {
++                continue;
++            }
++
++            if (s != fSurface) {
++                addressRegister = &fOvl0_2LRegisters[
++                    (ANGELICAN_FB_OVL_L0_ADDR +
++                    layer * ANGELICAN_FB_OVL_LAYER_STRIDE) / 4];
++
++                bool ok = patchScanout(
++                    s, addressRegister, layer, 1, "OVL0_2L");
++
++                s->release();
++
++                if (ok) {
++                    return true;
++                }
++            } else {
++                s->release();
++            }
++        }
++    }
++
++    /*
++     * OVL0
++     *
++     * LARB port 0.
++     */
++    enable = fOvl0Registers[
++        ANGELICAN_FB_OVL_EN / 4];
++
++    sourceControl = fOvl0Registers[
++        ANGELICAN_FB_OVL_SRC_CON / 4];
++
++    if (enable & 1U) {
++        for (layer = 0; layer < 4; layer++) {
++            if (!(sourceControl & (1U << layer))) {
++                continue;
++            }
++
++            if (!(mask & (1U << layer))) {
++                continue;
++            }
++
++            id = get32(rec, 0x54 + 4 * layer);
++            if (id == 0) {
++                continue;
++            }
++
++            s = angelican_surface_copy(id);
++            if (s == NULL) {
++                continue;
++            }
++
++            if (s != fSurface) {
++                addressRegister = &fOvl0Registers[
++                    (ANGELICAN_FB_OVL_L0_ADDR +
++                    layer * ANGELICAN_FB_OVL_LAYER_STRIDE) / 4];
++
++                bool ok = patchScanout(
++                    s, addressRegister, layer, 0, "OVL0");
++
++                s->release();
++
++                if (ok) {
++                    return true;
++                }
++            } else {
++                s->release();
++            }
++        }
++    }
++
++    /*
++     * RDMA0
++     *
++     * LARB port 2.
++     */
++    rdmaGlobal = fRdma0Registers[
++        ANGELICAN_FB_RDMA_GLOBAL_CON / 4];
++
++    if ((rdmaGlobal & 1U) &&
++        (rdmaGlobal & (1U << 1)) &&
++        (mask & 1U)) {
++
++        id = get32(rec, 0x54);
++
++        if (id != 0) {
++            s = angelican_surface_copy(id);
++
++            if (s != NULL) {
++                if (s != fSurface) {
++                    addressRegister = &fRdma0Registers[
++                        ANGELICAN_FB_RDMA_MEM_START_ADDR / 4];
++
++                    bool ok = patchScanout(
++                        s, addressRegister, 0, 2, "RDMA0");
++
++                    s->release();
++
++                    if (ok) {
++                        return true;
++                    }
++                } else {
++                    s->release();
++                }
++            }
++        }
++    }
++
++    return false;
++}
++
+ static uint32_t angelican_fb_swaps_logged;
+ 
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+@@ -855,6 +1328,13 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		}
+ 	}
+ 
++	if (!fCpuCopy && tryZeroCopy(rec, mask)) {
++		IOLockUnlock(fLock);
++		return;
++	}
++
++	restoreScanout();
++
+ 	for (uint32_t layer = 0; layer < ANGELICAN_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+diff --git a/iokit/Kernel/arm/AngelicanSurface.cpp b/iokit/Kernel/arm/AngelicanSurface.cpp
+index b609e01..79c4490 100644
+--- a/iokit/Kernel/arm/AngelicanSurface.cpp
++++ b/iokit/Kernel/arm/AngelicanSurface.cpp
+@@ -205,7 +205,7 @@ angelican_surface_alloc(void)
+ 		return NULL;
+ 	}
+ 	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
++	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, page_size, page_size);
+ 	if (s->state == NULL) {
+ 		s->release();
+ 		return NULL;
+@@ -689,7 +689,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&angelican_surface_wired) +
+ 		    s->allocSize <= ANGELICAN_SURFACE_WIRED_MAX) {
+ 			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, s->allocSize, page_size);
+ 		}
+ 		if (mem == NULL) {
+ 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&angelican_surface_wired);
