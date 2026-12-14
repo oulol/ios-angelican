@@ -1,8 +1,8 @@
 diff --git a/iokit/Kernel/arm/AngelicanFramebuffer.cpp b/iokit/Kernel/arm/AngelicanFramebuffer.cpp
-index 2468727..31f3c46 100644
+index 2468727..83a32b4 100644
 --- a/iokit/Kernel/arm/AngelicanFramebuffer.cpp
 +++ b/iokit/Kernel/arm/AngelicanFramebuffer.cpp
-@@ -92,6 +92,23 @@ enum {
+@@ -92,6 +92,31 @@ enum {
  	kAngelicanFBNotifications           = 72,
  };
  
@@ -21,12 +21,20 @@ index 2468727..31f3c46 100644
 +#define ANGELICAN_FB_RDMA_GLOBAL_CON       0x010U
 +#define ANGELICAN_FB_RDMA_MEM_START_ADDR   0xF00U
 +
++#define ANGELICAN_FB_OVL_L0_PITCH          0x044U
++#define ANGELICAN_FB_RDMA_MEM_SRC_PITCH    0x02CU
++
++#define ANGELICAN_FB_PITCH_MASK            0x0000FFFFU
++
++/* Angelican boot framebuffer: 720 * 4, padded to 736 pixels. */
++#define ANGELICAN_FB_PANEL_ROW_BYTES       2944U
++
 +#define ANGELICAN_FB_M4U_ENABLE            (1U << 0)
 +
  #define ANGELICAN_FB_SWAP_REC_SIZE          0x46c
  #define ANGELICAN_FB_LAYERS                 4
  #define ANGELICAN_FB_NOTIFY_TYPES           8
-@@ -184,6 +201,22 @@ class AppleCLCD : public IOMobileFramebuffer {
+@@ -184,6 +209,27 @@ class AppleCLCD : public IOMobileFramebuffer {
  	IOReturn            fLastBacklightError;
  	bool                fBacklightErrorLogged;
  
@@ -34,6 +42,11 @@ index 2468727..31f3c46 100644
 +	volatile uint32_t *fOvl0Registers;
 +	volatile uint32_t *fOvl0_2LRegisters;
 +	volatile uint32_t *fRdma0Registers;
++
++	volatile uint32_t *fScanoutPitchRegister;
++
++	uint32_t fScanoutOriginalPitch;
++	uint32_t fScanoutCurrentPitch;
 +
 +	bool fScanoutReady;
 +	bool fCpuCopy;
@@ -49,7 +62,7 @@ index 2468727..31f3c46 100644
  	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
  	IOReturn sendDCSOnce(uint8_t command, const uint8_t *parameters, uint8_t count);
  	IOReturn sendDCS(uint8_t command, const uint8_t *parameters, uint8_t count);
-@@ -212,6 +245,15 @@ public:
+@@ -212,6 +258,15 @@ public:
  	IOReturn setBrightnessRequest(uint32_t level);
  	IOReturn getBrightnessRequest(uint32_t *level);
  	IOReturn requestPowerChange(uint64_t state);
@@ -65,7 +78,30 @@ index 2468727..31f3c46 100644
  };
  
  OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
-@@ -337,6 +379,47 @@ AppleCLCD::start(IOService *provider)
+@@ -252,6 +307,22 @@ AppleCLCD::start(IOService *provider)
+ 	fWidth = (uint32_t)video.v_width;
+ 	fHeight = (uint32_t)video.v_height;
+ 	fRowBytes = (uint32_t)video.v_rowBytes;
++
++	/*
++	* The Angelican 720x1600 framebuffer has a physical stride
++	* of 2944 bytes (736 pixels), not 2880 bytes.
++	*
++	* PE_Video may report the logical width-derived pitch.
++	* The actual reserved framebuffer layout is authoritative.
++	*/
++	if (fWidth == 720 && fHeight == 1600) {
++		if (fRowBytes != ANGELICAN_FB_PANEL_ROW_BYTES) {
++			IOLog("ANGELICAN FB: correcting boot stride %u -> %u\n",
++				fRowBytes, ANGELICAN_FB_PANEL_ROW_BYTES);
++
++			fRowBytes = ANGELICAN_FB_PANEL_ROW_BYTES;
++		}
++	}
+ 	if (fPhys == 0 || fWidth == 0 || fHeight == 0 ||
+ 	    fRowBytes < fWidth * 4 || (fRowBytes & 3u) != 0) {
+ 		IOLog("ANGELICAN FB: no valid boot framebuffer\n");
+@@ -337,6 +408,57 @@ AppleCLCD::start(IOService *provider)
  	if (!fHardwareReady) {
  		IOLog("ANGELICAN FB: MT6765 DSI/PIO mapping unavailable; brightness control disabled\n");
  	}
@@ -93,6 +129,16 @@ index 2468727..31f3c46 100644
 +	fScanoutCurrentAddress = 0;
 +	fScanoutSurface = NULL;
 +
++	fScanoutPitchRegister = NULL;
++
++	fScanoutOriginalAddress = 0;
++	fScanoutOriginalPitch = 0;
++
++	fScanoutCurrentAddress = 0;
++	fScanoutCurrentPitch = 0;
++
++	fScanoutSurface = NULL;
++
 +	/*
 +	* Default: attempt direct scanout.
 +	*
@@ -113,7 +159,7 @@ index 2468727..31f3c46 100644
  	return true;
  }
  
-@@ -836,6 +919,396 @@ get32(const uint8_t *p, uint32_t off)
+@@ -836,6 +958,500 @@ get32(const uint8_t *p, uint32_t off)
  	return v;
  }
  
@@ -239,16 +285,25 @@ index 2468727..31f3c46 100644
 +{
 +    if (fScanoutAddressRegister != NULL) {
 +        *fScanoutAddressRegister = fScanoutOriginalAddress;
-+        OSSynchronizeIO();
 +    }
 +
++    if (fScanoutPitchRegister != NULL) {
++        *fScanoutPitchRegister = fScanoutOriginalPitch;
++    }
++
++    OSSynchronizeIO();
++
 +    fScanoutAddressRegister = NULL;
++    fScanoutPitchRegister = NULL;
++
 +    fScanoutOriginalAddress = 0;
++    fScanoutOriginalPitch = 0;
++
 +    fScanoutCurrentAddress = 0;
++    fScanoutCurrentPitch = 0;
 +
 +    OSSafeReleaseNULL(fScanoutSurface);
 +}
-+
 +
 +/*
 + * Patch one scanout engine.
@@ -263,20 +318,46 @@ index 2468727..31f3c46 100644
 +AppleCLCD::patchScanout(
 +    AngelicanSurface *surface,
 +    volatile uint32_t *addressRegister,
++    volatile uint32_t *pitchRegister,
 +    unsigned int layer,
 +    unsigned int m4uPort,
 +    const char *engineName)
 +{
 +    uint32_t larbCtrl;
 +    uint32_t physicalAddress;
++
++    uint32_t sourcePitch;
 +    uint32_t oldAddress;
++    uint32_t oldPitch;
++    uint32_t newPitch;
++
 +    bool newRegister;
 +
-+    if (!fScanoutReady || surface == NULL ||
-+        addressRegister == NULL) {
++    if (!fScanoutReady ||
++        surface == NULL ||
++        addressRegister == NULL ||
++        pitchRegister == NULL) {
 +        return false;
 +    }
 +
++    /*
++     * The MT6765 OVL/RDMA pitch fields are 16 bits.
++     * Pitch is expressed in bytes.
++     */
++    sourcePitch = surface->bytesPerRow;
++
++    if (sourcePitch < surface->width * 4U ||
++        sourcePitch > ANGELICAN_FB_PITCH_MASK ||
++        (sourcePitch & 3U) != 0) {
++        IOLog("ANGELICAN FB: %s layer %u invalid pitch %u\n",
++            engineName, layer, sourcePitch);
++        return false;
++    }
++
++    /*
++     * Check M4U translation.
++     * This implementation only supports direct physical addressing.
++     */
 +    larbCtrl = fLarbRegisters[
 +        ANGELICAN_FB_LARB_NONSEC_CON(m4uPort) / 4];
 +
@@ -284,11 +365,8 @@ index 2468727..31f3c46 100644
 +        return false;
 +    }
 +
-+    /*
-+     * The test only replaces the address. It doesn't reconfigure
-+     * the source geometry, pitch, or pixel format.
-+     */
-+    if (surface->width != fWidth || surface->height != fHeight) {
++    if (surface->width != fWidth ||
++        surface->height != fHeight) {
 +        return false;
 +    }
 +
@@ -296,30 +374,68 @@ index 2468727..31f3c46 100644
 +        return false;
 +    }
 +
-+    newRegister = fScanoutAddressRegister != addressRegister;
++    /*
++     * Save the original engine state if switching to another engine.
++     */
++    newRegister =
++        fScanoutAddressRegister != addressRegister ||
++        fScanoutPitchRegister != pitchRegister;
 +
 +    if (newRegister) {
 +        restoreScanout();
 +
 +        fScanoutAddressRegister = addressRegister;
++        fScanoutPitchRegister = pitchRegister;
++
 +        fScanoutOriginalAddress = *addressRegister;
++        fScanoutOriginalPitch = *pitchRegister;
 +    }
 +
 +    oldAddress = *addressRegister;
++    oldPitch = *pitchRegister;
 +
++    /*
++     * Preserve OVL pitch control bits (alpha selection, etc.).
++     * Only replace the lower 16-bit source pitch.
++     */
++    newPitch =
++        (oldPitch & ~ANGELICAN_FB_PITCH_MASK) |
++        sourcePitch;
++
++    /*
++     * Update both the source pitch and source physical address.
++     */
++    *pitchRegister = newPitch;
 +    *addressRegister = physicalAddress;
++
 +    OSSynchronizeIO();
 +
-+    if (*addressRegister != physicalAddress) {
-+        IOLog("ANGELICAN FB: %s layer %u address write failed\n",
-+            engineName, layer);
++    /*
++     * Verify both register writes.
++     */
++    if (*addressRegister != physicalAddress ||
++        *pitchRegister != newPitch) {
++
++        IOLog("ANGELICAN FB: %s layer %u scanout update failed "
++            "(addr %08x/%08x pitch %08x/%08x)\n",
++            engineName, layer,
++            *addressRegister, physicalAddress,
++            *pitchRegister, newPitch);
 +
 +        *addressRegister = oldAddress;
++        *pitchRegister = oldPitch;
++
 +        OSSynchronizeIO();
 +
 +        if (newRegister) {
 +            fScanoutAddressRegister = NULL;
++            fScanoutPitchRegister = NULL;
++
 +            fScanoutOriginalAddress = 0;
++            fScanoutOriginalPitch = 0;
++
++            fScanoutCurrentAddress = 0;
++            fScanoutCurrentPitch = 0;
 +        }
 +
 +        return false;
@@ -328,8 +444,12 @@ index 2468727..31f3c46 100644
 +    bool changed =
 +        newRegister ||
 +        fScanoutCurrentAddress != physicalAddress ||
++        fScanoutCurrentPitch != sourcePitch ||
 +        fScanoutSurface != surface;
 +
++    /*
++     * Retain the surface while the hardware scans it out.
++     */
 +    if (fScanoutSurface != surface) {
 +        surface->retain();
 +
@@ -340,10 +460,13 @@ index 2468727..31f3c46 100644
 +    }
 +
 +    fScanoutCurrentAddress = physicalAddress;
++    fScanoutCurrentPitch = sourcePitch;
 +
 +    if (changed) {
-+        IOLog("ANGELICAN FB: %s layer %u -> PA 0x%08x surface %u\n",
-+            engineName, layer, physicalAddress, surface->id);
++        IOLog("ANGELICAN FB: %s layer %u -> "
++            "PA 0x%08x pitch %u surface %u\n",
++            engineName, layer,
++            physicalAddress, sourcePitch, surface->id);
 +    }
 +
 +    return true;
@@ -362,6 +485,7 @@ index 2468727..31f3c46 100644
 +
 +    AngelicanSurface *s;
 +    volatile uint32_t *addressRegister;
++	volatile uint32_t *pitchRegister;
 +
 +    if (!fScanoutReady) {
 +        return false;
@@ -400,11 +524,20 @@ index 2468727..31f3c46 100644
 +
 +            if (s != fSurface) {
 +                addressRegister = &fOvl0_2LRegisters[
-+                    (ANGELICAN_FB_OVL_L0_ADDR +
-+                    layer * ANGELICAN_FB_OVL_LAYER_STRIDE) / 4];
++					(ANGELICAN_FB_OVL_L0_ADDR +
++					layer * ANGELICAN_FB_OVL_LAYER_STRIDE) / 4];
 +
-+                bool ok = patchScanout(
-+                    s, addressRegister, layer, 1, "OVL0_2L");
++				pitchRegister = &fOvl0_2LRegisters[
++					(ANGELICAN_FB_OVL_L0_PITCH +
++					layer * ANGELICAN_FB_OVL_LAYER_STRIDE) / 4];
++
++				bool ok = patchScanout(
++					s,
++					addressRegister,
++					pitchRegister,
++					layer,
++					1,
++					"OVL0_2L");
 +
 +                s->release();
 +
@@ -450,11 +583,20 @@ index 2468727..31f3c46 100644
 +
 +            if (s != fSurface) {
 +                addressRegister = &fOvl0Registers[
-+                    (ANGELICAN_FB_OVL_L0_ADDR +
-+                    layer * ANGELICAN_FB_OVL_LAYER_STRIDE) / 4];
++					(ANGELICAN_FB_OVL_L0_ADDR +
++					layer * ANGELICAN_FB_OVL_LAYER_STRIDE) / 4];
 +
-+                bool ok = patchScanout(
-+                    s, addressRegister, layer, 0, "OVL0");
++				pitchRegister = &fOvl0Registers[
++					(ANGELICAN_FB_OVL_L0_PITCH +
++					layer * ANGELICAN_FB_OVL_LAYER_STRIDE) / 4];
++
++				bool ok = patchScanout(
++					s,
++					addressRegister,
++					pitchRegister,
++					layer,
++					0,
++					"OVL0");
 +
 +                s->release();
 +
@@ -487,10 +629,18 @@ index 2468727..31f3c46 100644
 +            if (s != NULL) {
 +                if (s != fSurface) {
 +                    addressRegister = &fRdma0Registers[
-+                        ANGELICAN_FB_RDMA_MEM_START_ADDR / 4];
++						ANGELICAN_FB_RDMA_MEM_START_ADDR / 4];
 +
-+                    bool ok = patchScanout(
-+                        s, addressRegister, 0, 2, "RDMA0");
++					pitchRegister = &fRdma0Registers[
++						ANGELICAN_FB_RDMA_MEM_SRC_PITCH / 4];
++
++					bool ok = patchScanout(
++						s,
++						addressRegister,
++						pitchRegister,
++						0,
++						2,
++						"RDMA0");
 +
 +                    s->release();
 +
@@ -510,7 +660,7 @@ index 2468727..31f3c46 100644
  static uint32_t angelican_fb_swaps_logged;
  
  /* Copy each enabled layer's surface into the panel memory (no scaling). */
-@@ -855,6 +1328,13 @@ AppleCLCD::swap(const uint8_t *rec)
+@@ -855,6 +1471,13 @@ AppleCLCD::swap(const uint8_t *rec)
  		}
  	}
  
