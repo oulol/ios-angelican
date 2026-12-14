@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/AngelicanFramebuffer.cpp b/iokit/Kernel/arm/AngelicanFramebuffer.cpp
-index 2468727..83a32b4 100644
+index 2468727..486e7dc 100644
 --- a/iokit/Kernel/arm/AngelicanFramebuffer.cpp
 +++ b/iokit/Kernel/arm/AngelicanFramebuffer.cpp
 @@ -92,6 +92,31 @@ enum {
@@ -62,14 +62,16 @@ index 2468727..83a32b4 100644
  	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
  	IOReturn sendDCSOnce(uint8_t command, const uint8_t *parameters, uint8_t count);
  	IOReturn sendDCS(uint8_t command, const uint8_t *parameters, uint8_t count);
-@@ -212,6 +258,15 @@ public:
+@@ -212,6 +258,17 @@ public:
  	IOReturn setBrightnessRequest(uint32_t level);
  	IOReturn getBrightnessRequest(uint32_t *level);
  	IOReturn requestPowerChange(uint64_t state);
 +
 +	bool tryZeroCopy(const uint8_t *rec, uint32_t mask);
-+	bool patchScanout(AngelicanSurface *surface,
++	bool patchScanout(
++		AngelicanSurface *surface,
 +		volatile uint32_t *addressRegister,
++		volatile uint32_t *pitchRegister,
 +		unsigned int layer,
 +		unsigned int m4uPort,
 +		const char *engineName);
@@ -78,7 +80,7 @@ index 2468727..83a32b4 100644
  };
  
  OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
-@@ -252,6 +307,22 @@ AppleCLCD::start(IOService *provider)
+@@ -252,6 +309,22 @@ AppleCLCD::start(IOService *provider)
  	fWidth = (uint32_t)video.v_width;
  	fHeight = (uint32_t)video.v_height;
  	fRowBytes = (uint32_t)video.v_rowBytes;
@@ -101,7 +103,7 @@ index 2468727..83a32b4 100644
  	if (fPhys == 0 || fWidth == 0 || fHeight == 0 ||
  	    fRowBytes < fWidth * 4 || (fRowBytes & 3u) != 0) {
  		IOLog("ANGELICAN FB: no valid boot framebuffer\n");
-@@ -337,6 +408,57 @@ AppleCLCD::start(IOService *provider)
+@@ -337,6 +410,57 @@ AppleCLCD::start(IOService *provider)
  	if (!fHardwareReady) {
  		IOLog("ANGELICAN FB: MT6765 DSI/PIO mapping unavailable; brightness control disabled\n");
  	}
@@ -159,7 +161,7 @@ index 2468727..83a32b4 100644
  	return true;
  }
  
-@@ -836,6 +958,500 @@ get32(const uint8_t *p, uint32_t off)
+@@ -836,6 +960,500 @@ get32(const uint8_t *p, uint32_t off)
  	return v;
  }
  
@@ -660,7 +662,7 @@ index 2468727..83a32b4 100644
  static uint32_t angelican_fb_swaps_logged;
  
  /* Copy each enabled layer's surface into the panel memory (no scaling). */
-@@ -855,6 +1471,13 @@ AppleCLCD::swap(const uint8_t *rec)
+@@ -855,6 +1473,13 @@ AppleCLCD::swap(const uint8_t *rec)
  		}
  	}
  
