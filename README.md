@@ -426,7 +426,7 @@ python3 tools/mkpayload.py \
     out/angelican.adt \
     out/angelican.payload \
     --page-size 0x1000 \
-    --cmdline 'serial=1 debug=0xc keepsyms=1 cpus=1 rd=emmcroot0 emmcroot=userdata rootrw=1 launchd_unsecure_cache=1 unentitled_ios_sim_launch=1 ignition_level=1 -enable_kprintf_spam wdt=-1 wdt_test=no_user_checkin'
+    --cmdline 'serial=1 debug=0xc keepsyms=1 cpus=4 rd=emmcroot0 emmcroot=userdata rootrw=1 launchd_unsecure_cache=1 unentitled_ios_sim_launch=1 ignition_level=1 -enable_kprintf_spam wdt=-1 wdt_test=no_user_checkin angelicankpd=1 angelicanfb_noconsole=1 angelicanfb_cpucopy=1'
 ```
 
 ### Exact ANGELICAN boot arguments
@@ -434,7 +434,7 @@ python3 tools/mkpayload.py \
 The command line above is the project's established ANGELICAN configuration:
 
 ```text
-serial=1 debug=0xc keepsyms=1 cpus=1 rd=emmcroot0 emmcroot=userdata rootrw=1 launchd_unsecure_cache=1 unentitled_ios_sim_launch=1 ignition_level=1 -enable_kprintf_spam wdt=-1 wdt_test=no_user_checkin
+serial=1 debug=0xc keepsyms=1 cpus=4 rd=emmcroot0 emmcroot=userdata rootrw=1 launchd_unsecure_cache=1 unentitled_ios_sim_launch=1 ignition_level=1 -enable_kprintf_spam wdt=-1 wdt_test=no_user_checkin angelicankpd=1 angelicanfb_noconsole=1 angelicanfb_cpucopy=1
 ```
 
 Do not replace it with a shortened generic command line.
@@ -485,7 +485,7 @@ python3 tools/mkpayload.py \
     out/angelican.payload \
     --android unpacked \
     --page-size 0x1000 \
-    --cmdline 'serial=1 debug=0xc keepsyms=1 cpus=1 rd=emmcroot0 emmcroot=userdata rootrw=1 launchd_unsecure_cache=1 unentitled_ios_sim_launch=1 ignition_level=1 -enable_kprintf_spam wdt=-1 wdt_test=no_user_checkin'
+    --cmdline 'serial=1 debug=0xc keepsyms=1 cpus=4 rd=emmcroot0 emmcroot=userdata rootrw=1 launchd_unsecure_cache=1 unentitled_ios_sim_launch=1 ignition_level=1 -enable_kprintf_spam wdt=-1 wdt_test=no_user_checkin angelicankpd=1 angelicanfb_noconsole=1 angelicanfb_cpucopy=1'
 ```
 
 The Android boot data is included in the payload alongside XNU and the ADT. The shim can then use that embedded data for its Android/Linux boot path.
