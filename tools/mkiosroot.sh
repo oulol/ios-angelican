@@ -127,6 +127,16 @@ printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
 	'<plist version="1.0"><dict><key>KeyBagKeys</key><data>U1dFRVQ=</data></dict></plist>' |
 	sudo install -m 0600 -o 0 -g 0 /dev/stdin "$work/root/private/var/keybags/systembag.kb"
 
+patcher="$(dirname "$(realpath "$0")")/sweet-root-tweaks.py"
+
+if [[ ! -f "$patcher" ]]; then
+	echo "Error: sweet-root-tweaks.py not found: $patcher" >&2
+	exit 1
+fi
+
+echo "applying root tweaks..."
+sudo python3 "$patcher" "$work/root"
+
 df -h "$work/root"
 sudo umount "$work/root"
 # Linux hfsplus decomposes some non-ASCII names (localized Shortcuts examples)
