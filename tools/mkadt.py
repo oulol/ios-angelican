@@ -281,7 +281,15 @@ def build_angelica_adt(hw, args):
 
     panic_base = dram_base + dram_size - panic_size if panic_size else 0
 
-    chosen_children = [make_node("memory-map", [prop_phandle(ph)])]
+    chosen_children = [
+        make_node("memory-map", [prop_phandle(ph)]),
+        make_node("asmb", [
+                prop_phandle(ph),
+                ('lp-sip0', u64(0x6f)),
+                ('lp-sip1', u32(1))
+            ]
+        )
+    ]
     chosen_props = [
         prop_phandle(ph),
         ("dram-base", u64(dram_base)),
@@ -297,6 +305,11 @@ def build_angelica_adt(hw, args):
         # Synthetic identifiers: never copy a different device's ECID.
         ("unique-chip-id", u64(args.ecid)),
         ("chip-id", u32(args.chip_id)),
+
+        ('certificate-production-status', u32(0)),
+        ('effective-production-status-ap', u32(0)),
+        ('certificate-security-mode', u32(1)),
+        ('effective-security-mode-sep', u32(1)),
     ]
     chosen = make_node("chosen", chosen_props, chosen_children)
 
@@ -318,6 +331,7 @@ def build_angelica_adt(hw, args):
             ("l2-cache-id", u32(cluster)),
             ("state", cstr("running" if logical_id == 0 else "stopped")),
             ("timebase-frequency", u32(hw["timer_frequency"])),
+            ("clock-frequency", u32(2301000000)),     
         ]))
     cpus = make_node("cpus", [
         prop_phandle(ph), ("#address-cells", u32(1)), ("#size-cells", u32(0))
@@ -340,7 +354,20 @@ def build_angelica_adt(hw, args):
         ("#address-cells", u32(2)),
         ("#size-cells", u32(2)),
         ("ranges", u64(0, args.soc_base, 0x100000000 - args.soc_base)),
-    ], [gic, make_node("wdt", [prop_phandle(ph), ("no-pmu", u32(1))])])
+    ], [
+        gic,
+        make_node("wdt", [
+            prop_phandle(ph),
+            ("no-pmu", u32(1))
+        ]),
+        make_node("disp0", [
+            prop_phandle(ph),
+            ("compatible", cstr("angelican,display")),
+            ("device_type", cstr("display-subsystem")),
+            ("canvas-width", u32(args.fb_width)),
+            ("canvas-height", u32(args.fb_height)),
+        ])
+    ])
 
     fbcon = make_node("angelican-fbcon", [
         prop_phandle(ph),
@@ -361,7 +388,8 @@ def build_angelica_adt(hw, args):
     buttons = make_node("buttons", [
         prop_phandle(ph),
         ("button-names", cstr("volup") + cstr("voldown") + cstr("hold")),
-        ("home-button-type", u32(0)),
+        ("home-button-type", u32(2)),
+        ("opposed-power-vol-buttons", u32(1)),
     ])
 
     sdcard = make_node("angelican-sdcard", [
