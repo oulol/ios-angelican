@@ -194,6 +194,8 @@ gh workflow run xnu.yml \
     -f keep_going=true
 ```
 
+Run xnu-intel if macos-15 runners never start.
+
 The workflow configuration:
 
 | Input | Value |
@@ -214,7 +216,7 @@ Check the run:
 ```bash
 gh run list \
     -R oulol/ios-angelican \
-    --workflow xnu.yml \
+    --workflow xnu-intel.yml \
     --limit 5
 ```
 
