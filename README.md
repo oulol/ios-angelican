@@ -426,7 +426,7 @@ python3 tools/mkpayload.py \
     out/angelican.adt \
     out/angelican.payload \
     --page-size 0x1000 \
-    --cmdline 'serial=1 debug=0xc keepsyms=1 cpus=4 rd=emmcroot0 emmcroot=userdata rootrw=1 launchd_unsecure_cache=1 unentitled_ios_sim_launch=1 ignition_level=1 -enable_kprintf_spam wdt=-1 wdt_test=no_user_checkin angelicankpd=1 angelicanfb_noconsole=1 angelicanfb_cpucopy=1'
+    --cmdline 'serial=1 debug=0xc keepsyms=1 cpus=4 rd=emmcroot0 emmcroot=userdata rootrw=1 launchd_unsecure_cache=1 unentitled_ios_sim_launch=1 ignition_level=1 -enable_kprintf_spam wdt=-1 wdt_test=no_user_checkin angelicankpd=1 angelicanfb_noconsole=1'
 ```
 
 ### Exact ANGELICAN boot arguments
@@ -434,26 +434,29 @@ python3 tools/mkpayload.py \
 The command line above is the project's established ANGELICAN configuration:
 
 ```text
-serial=1 debug=0xc keepsyms=1 cpus=4 rd=emmcroot0 emmcroot=userdata rootrw=1 launchd_unsecure_cache=1 unentitled_ios_sim_launch=1 ignition_level=1 -enable_kprintf_spam wdt=-1 wdt_test=no_user_checkin angelicankpd=1 angelicanfb_noconsole=1 angelicanfb_cpucopy=1
+serial=1 debug=0xc keepsyms=1 cpus=4 rd=emmcroot0 emmcroot=userdata rootrw=1 launchd_unsecure_cache=1 unentitled_ios_sim_launch=1 ignition_level=1 -enable_kprintf_spam wdt=-1 wdt_test=no_user_checkin angelicankpd=1 angelicanfb_noconsole=1
 ```
 
 Do not replace it with a shortened generic command line.
 
-| Argument | Purpose |
-|---|---|
-| `serial=1` | Select the configured serial console |
-| `debug=0xc` | XNU debugging configuration |
-| `keepsyms=1` | Preserve kernel symbols |
-| `cpus=1` | Current established CPU boot setting |
-| `rd=emmcroot0` | Select the eMMC root device |
-| `emmcroot=userdata` | Select the GPT partition named `userdata` |
-| `rootrw=1` | Enable the ANGELICAN read/write root path |
-| `launchd_unsecure_cache=1` | Enable the unsealed/unsecure launchd cache path |
-| `unentitled_ios_sim_launch=1` | Enable the unentitled iOS simulator launch path |
-| `ignition_level=1` | Use dyld ignition level 1 |
-| `-enable_kprintf_spam` | Enable the XNU kernel printf debugging option |
-| `wdt=-1` | Watchdog boot argument |
-| `wdt_test=no_user_checkin` | Watchdog test configuration |
+| Argument | Value | Description |
+|---|---|---|
+| `serial` | `1` | Enables serial console output. |
+| `debug` | `0xc` | Sets XNU kernel debug flags. |
+| `keepsyms` | `1` | Preserves kernel symbols for readable panic logs and backtraces. |
+| `cpus` | `4` | Limits XNU to four logical CPUs. |
+| `rd` | `emmcroot0` | Specifies the root device. |
+| `emmcroot` | `userdata` | Selects the `userdata` eMMC partition as the root filesystem source. |
+| `rootrw` | `1` | Enables read-write root filesystem mounting. |
+| `launchd_unsecure_cache` | `1` | Allows launchd to use an untrusted/custom system cache. |
+| `unentitled_ios_sim_launch` | `1` | Relaxes entitlement restrictions for iOS Simulator-related process launching. |
+| `ignition_level` | `1` | Sets the system ignition/initialization level. |
+| `-enable_kprintf_spam` | Flag | Enables verbose kernel `kprintf` output. |
+| `wdt` | `-1` | Disables the watchdog timeout. |
+| `wdt_test` | `no_user_checkin` | Selects the watchdog test mode that does not require user-space check-ins. |
+| `angelicankpd` | `1` | Enables the ANGELICAN kernel power/display functionality. |
+| `angelicanfb_noconsole` | `1` | Prevents the framebuffer console from overwriting the display. |
+| `angelicanfb_cpucopy` | `1` | Uses CPU-based framebuffer copying. |
 
 For an SD-card root, change only the root-device pair:
 
