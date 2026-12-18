@@ -231,6 +231,8 @@ Replace `RUN_ID` with the actual run ID.
 
 The workflow also uploads an `xnu-buildtree` artifact containing build outputs useful for local compilation and debugging.
 
+Or you could use a prebuilt kernel from this repo's actions.
+
 Find the downloaded kernel:
 
 ```bash
