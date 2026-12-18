@@ -21,7 +21,7 @@ while (( $# > 0 )); do
             INPUTWAIT=1
             ;;
         --help|-h)
-            echo "Usage: $0 [--bootmenu] [payload.bin]"
+            echo "Usage: $0 [--bootmenu] [--inputwait] [payload.bin]"
             exit 0
             ;;
         -*)
