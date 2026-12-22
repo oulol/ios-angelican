@@ -128130,10 +128130,10 @@ index 0000000..0ee6f89
 +#endif /* SOC1_0_RAM_WIFI_1_1_HDR_BIN_INCLUDED */
 diff --git a/iokit/Kernel/arm/AngelicanBluetooth.cpp b/iokit/Kernel/arm/AngelicanBluetooth.cpp
 new file mode 100644
-index 0000000..b3ee402
+index 0000000..966660b
 --- /dev/null
 +++ b/iokit/Kernel/arm/AngelicanBluetooth.cpp
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,99 @@
 +/*
 + * Publish the controller service that iOS's Bluetooth stack locates by name.
 + * CONNSYS bring-up and controller-address discovery happen before this helper
@@ -128164,8 +128164,6 @@ index 0000000..b3ee402
 +	IOService *platform = IOService::getPlatform();
 +	AngelicanBluetooth *node;
 +	OSData *data;
-+	uint32_t transport_encoding = 3;
-+	uint32_t transport_speed = 3000000;
 +
 +	if (address == NULL) {
 +		return false;
@@ -128210,10 +128208,9 @@ index 0000000..b3ee402
 +		return false;
 +	}
 +	data->release();
-+	if (!node->setProperty("transport-encoding", &transport_encoding,
-+	    sizeof(transport_encoding)) ||
-+	    !node->setProperty("transport-speed", &transport_speed,
-+	    sizeof(transport_speed))) {
++	/* These are numeric registry properties; raw OSData does not match them. */
++	if (!node->setProperty("transport-encoding", (uint64_t)3, 32) ||
++	    !node->setProperty("transport-speed", (uint64_t)3000000, 32)) {
 +		node->stop(platform);
 +		node->detach(platform);
 +		node->release();
@@ -128236,6 +128233,47 @@ index 0000000..b3ee402
 +}
 +
 +#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 4eba83e..d6ebd58 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -35,6 +35,7 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOUserClient.h>
+ #include <libkern/c++/OSAllocation.h>
++#include <pexpert/arm64/board_config.h>
+ 
+ extern "C" {
+ #include <libkern/amfi/amfi.h>
+@@ -106,11 +107,28 @@ static void IOOpenPolledCoreFile(thread_call_param_t __unused, thread_call_param
+ thread_call_t corefile_open_call = NULL;
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
++extern "C" int angelican_bluetooth_init(void);
++#endif
++
+ kern_return_t
+ IOKitBSDInit( void )
+ {
+ 	IOService::publishResource("IOBSD");
+ 
++#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
++	/*
++	 * Bluetooth is a board service, not a side effect of choosing one of the
++	 * Angelican storage root devices. Start it at the common IOKit/BSD handoff
++	 * so alternate root-device paths still bring up the controller. The eMMC
++	 * and SD hooks also call this idempotent initializer as a fallback.
++	 */
++	int bluetooth_error = angelican_bluetooth_init();
++	if (bluetooth_error != 0) {
++		IOLog("ANGELICAN BT: common startup failed (%d)\n", bluetooth_error);
++	}
++#endif
++
+ #if IOPOLLED_COREFILE
+ 	corefile_open_call = thread_call_allocate_with_options(IOOpenPolledCoreFile, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+ #endif
 diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
 index 87083ca..670b34c 100644
 --- a/iokit/conf/files.arm64
