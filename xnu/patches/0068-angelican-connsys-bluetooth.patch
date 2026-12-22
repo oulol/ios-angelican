@@ -931,10 +931,10 @@ index c5ef16e..b3bc8a8 100644
  }
 diff --git a/bsd/dev/connsys/angelican_connsys.c b/bsd/dev/connsys/angelican_connsys.c
 new file mode 100644
-index 0000000..3a1e3e2
+index 0000000..5abce17
 --- /dev/null
 +++ b/bsd/dev/connsys/angelican_connsys.c
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,416 @@
 +/*
 + * Angelican MT6765 CONNSYS power-up and Bluetooth firmware staging.
 + * Only the shared MCU and Bluetooth ROM patches are installed here; network
@@ -1029,6 +1029,7 @@ index 0000000..3a1e3e2
 +    { CONSYS_EMI_BASE, CONSYS_EMI_SIZE, 0 },
 +};
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 +static bool g_connsys_started;
 +static bool g_connsys_attempted;
 +static bool g_mmio_mapped;
