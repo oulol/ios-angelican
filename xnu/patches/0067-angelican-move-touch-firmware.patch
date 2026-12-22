@@ -1,0 +1,19 @@
+diff --git a/bsd/dev/angelican_touch.c b/bsd/dev/angelican_touch.c
+index 7cada63..cdbf131 100644
+--- a/bsd/dev/angelican_touch.c
++++ b/bsd/dev/angelican_touch.c
+@@ -14,8 +14,8 @@
+ #include "angelican_touch.h"
+ 
+ #if defined(__has_include)
+-#if __has_include("nt36525b_dijing.h")
+-#include "nt36525b_dijing.h"
++#if __has_include("firmware/nt36525b_dijing.h")
++#include "firmware/nt36525b_dijing.h"
+ #define ANGELICAN_TOUCH_HAS_FIRMWARE 1
+ #endif
+ #endif
+diff --git a/bsd/dev/nt36525b_dijing.h b/bsd/dev/firmware/nt36525b_dijing.h
+similarity index 100%
+rename from bsd/dev/nt36525b_dijing.h
+rename to bsd/dev/firmware/nt36525b_dijing.h
