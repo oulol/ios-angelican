@@ -14,14 +14,13 @@ index 1a35e10..3a5caa6 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/angelican_bluetooth.c b/bsd/dev/angelican_bluetooth.c
 new file mode 100644
-index 0000000..c9b8689
+index 0000000..bfd73a3
 --- /dev/null
 +++ b/bsd/dev/angelican_bluetooth.c
-@@ -0,0 +1,901 @@
+@@ -0,0 +1,859 @@
 +/*
-+ * Angelican MT6765 Bluetooth controller bring-up for iOS's Bluetooth stack.
-+ * CONNSYS/WMT owns the hardware transport; the IOKit side publishes the
-+ * controller registry node expected by bluetoothd. This is not a GATT demo.
++ * Angelican MT6765 Bluetooth controller transport and WMT bring-up.
++ * The Bluetooth registry node is supplied by the board configuration.
 + */
 +#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
 +
@@ -47,9 +46,6 @@ index 0000000..c9b8689
 +#include <skywalk/channel/os_channel.h>
 +
 +#include "connsys/angelican_connsys.h"
-+
-+extern bool AngelicanBluetoothNode(const uint8_t address[6]);
-+extern void AngelicanBluetoothNodeRemove(void);
 +
 +static bool g_bluetooth_started;
 +static LCK_GRP_DECLARE(g_bluetooth_lock_group, "angelican_bluetooth");
@@ -822,36 +818,20 @@ index 0000000..c9b8689
 +		g_bt_tx_pool = NULL;
 +		g_bt_rx_pool = NULL;
 +	}
-+	ang_bt_nodes_remove();
-+}
-+
-+static bool
-+ang_address_valid(const uint8_t address[6])
-+{
-+	bool all_zero = true;
-+	bool all_ones = true;
-+
-+	for (size_t i = 0; i < 6u; ++i) {
-+		all_zero = all_zero && address[i] == 0u;
-+		all_ones = all_ones && address[i] == 0xFFu;
-+	}
-+	return !all_zero && !all_ones && (address[0] & 1u) == 0u;
 +}
 +
 +static int
 +ang_bluetooth_start_locked(void)
 +{
-+	uint8_t address[6];
-+	size_t address_length = 0;
 +	int error;
 +
 +	if (g_bluetooth_started) {
 +		return 0;
 +	}
 +
-+	error = angelican_connsys_init();
++	error = angelican_bluetooth_firmware_init();
 +	if (error != 0) {
-+		printf("ANGELICAN BT: CONNSYS init failed (%d)\n", error);
++		printf("ANGELICAN BT: WMT firmware init failed (%d)\n", error);
 +		return error;
 +	}
 +	error = angelican_wmt_bt_enable();
@@ -860,42 +840,20 @@ index 0000000..c9b8689
 +		return EIO;
 +	}
 +
-+	/* Configure before publishing the node so bluetoothd sees a live device. */
++	/* Reset the controller before exposing the H4BC transport. */
 +	error = ang_hci_command(0x0C03u, NULL, 0u, NULL);
-+	if (error == 0) {
-+		error = ang_hci_command(0x1009u, address, sizeof(address),
-+		    &address_length);
-+	}
-+	if (error != 0 || address_length != sizeof(address)) {
-+		printf("ANGELICAN BT: failed to obtain controller address (%d)\n",
-+		    error != 0 ? error : EIO);
-+		return error != 0 ? error : EIO;
-+	}
-+
-+	/* Bluetooth HCI BD_ADDR is returned least-significant octet first. */
-+	for (size_t i = 0; i < sizeof(address) / 2u; ++i) {
-+		uint8_t byte = address[i];
-+		address[i] = address[sizeof(address) - 1u - i];
-+		address[sizeof(address) - 1u - i] = byte;
-+	}
-+	if (!ang_address_valid(address)) {
-+		printf("ANGELICAN BT: controller returned invalid BD_ADDR\n");
-+		return EADDRNOTAVAIL;
++	if (error != 0) {
++		printf("ANGELICAN BT: HCI reset failed (%d)\n", error);
++		return error;
 +	}
 +	error = ang_bt_host_start();
 +	if (error != 0) {
 +		printf("ANGELICAN BT: H4BC host bridge init failed (%d)\n", error);
 +		return error;
 +	}
-+	if (!AngelicanBluetoothNode(address)) {
-+		printf("ANGELICAN BT: failed to publish bluetooth IOKit service\n");
-+		ang_bt_host_stop();
-+		return ENXIO;
-+	}
 +	thread_t thread = THREAD_NULL;
 +	if (kernel_thread_start(ang_bt_worker, NULL, &thread) != KERN_SUCCESS) {
 +		printf("ANGELICAN BT: H4BC worker thread could not start\n");
-+		AngelicanBluetoothNodeRemove();
 +		ang_bt_host_stop();
 +		return ENOMEM;
 +	}
@@ -920,22 +878,27 @@ index 0000000..c9b8689
 +
 +#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
 diff --git a/bsd/dev/angelican_emmc.c b/bsd/dev/angelican_emmc.c
-index 4545eb1..f18a5ee 100644
+index 4545eb1..f873c21 100644
 --- a/bsd/dev/angelican_emmc.c
 +++ b/bsd/dev/angelican_emmc.c
-@@ -74,6 +74,7 @@ struct mmc_info {
+@@ -74,6 +74,8 @@ struct mmc_info {
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern void angelican_touch_init(void);
  extern void angelican_keys_init(void);
++extern int angelican_connsys_init(void);
 +extern int angelican_bluetooth_init(void);
  
  /* ------------------------------------------------------------------------- */
  /* MT6765 / MT6357 addresses                                                  */
-@@ -1493,6 +1494,9 @@ angelican_emmc_init(void)
+@@ -1493,6 +1495,13 @@ angelican_emmc_init(void)
  
      angelican_touch_init();
      angelican_keys_init();
-+    int bluetooth_error = angelican_bluetooth_init();
++    int connsys_error = angelican_connsys_init();
++    if (connsys_error != 0)
++        printf("ANGELICAN eMMC: CONNSYS init failed (%d)\n", connsys_error);
++    int bluetooth_error = connsys_error == 0 ?
++        angelican_bluetooth_init() : connsys_error;
 +    if (bluetooth_error != 0)
 +        printf("ANGELICAN eMMC: Bluetooth init failed (%d)\n", bluetooth_error);
  
@@ -1017,22 +980,27 @@ index d2f775f..d4c129c 100644
  
  /*
 diff --git a/bsd/dev/angelican_sdcard.c b/bsd/dev/angelican_sdcard.c
-index c5ef16e..b3bc8a8 100644
+index c5ef16e..94e3e90 100644
 --- a/bsd/dev/angelican_sdcard.c
 +++ b/bsd/dev/angelican_sdcard.c
-@@ -72,6 +72,7 @@ struct mmc_info {
+@@ -72,6 +72,8 @@ struct mmc_info {
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern void angelican_touch_init(void);
  extern void angelican_keys_init(void);
++extern int angelican_connsys_init(void);
 +extern int angelican_bluetooth_init(void);
  
  /* ------------------------------------------------------------------------- */
  /* MT6765 / MT6357 addresses                                                  */
-@@ -1561,6 +1562,9 @@ static int angelican_sd_init(void)
+@@ -1561,6 +1563,13 @@ static int angelican_sd_init(void)
  
      angelican_touch_init();
      angelican_keys_init();
-+    int bluetooth_error = angelican_bluetooth_init();
++    int connsys_error = angelican_connsys_init();
++    if (connsys_error != 0)
++        printf("ANGELICAN SD: CONNSYS init failed (%d)\n", connsys_error);
++    int bluetooth_error = connsys_error == 0 ?
++        angelican_bluetooth_init() : connsys_error;
 +    if (bluetooth_error != 0)
 +        printf("ANGELICAN SD: Bluetooth init failed (%d)\n", bluetooth_error);
  
@@ -1040,14 +1008,14 @@ index c5ef16e..b3bc8a8 100644
  }
 diff --git a/bsd/dev/connsys/angelican_connsys.c b/bsd/dev/connsys/angelican_connsys.c
 new file mode 100644
-index 0000000..02a8cce
+index 0000000..b29e0cb
 --- /dev/null
 +++ b/bsd/dev/connsys/angelican_connsys.c
-@@ -0,0 +1,432 @@
+@@ -0,0 +1,485 @@
 +/*
-+ * Angelican MT6765 CONNSYS power-up and Bluetooth firmware staging.
-+ * Only the shared MCU and Bluetooth ROM patches are installed here; network
-+ * firmware download and host-interface support are intentionally out of scope.
++ * Angelican MT6765 CONNSYS power-up and shared MCU firmware staging.
++ * Bluetooth WMT patch loading is performed separately by angelican_bluetooth.c.
++ * Network firmware download and host-interface support are out of scope.
 + */
 +#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
 +
@@ -1063,7 +1031,6 @@ index 0000000..02a8cce
 +#include "angelican_connsys.h"
 +#include "../firmware/soc1_0_ram_bt_1_1_hdr.h"
 +#include "../firmware/soc1_0_ram_mcu_1_1_hdr.h"
-+#include "../firmware/soc1_0_patch_mcu_1_1_hdr.h"
 +
 +#define GPIO_BASE       0x10005000UL
 +#define INFRA_BASE      0x10001000UL
@@ -1073,6 +1040,7 @@ index 0000000..02a8cce
 +#define CONN_MCU_BASE   0x18002000UL
 +#define CONN_MISC_OFF   0x180B1000UL
 +#define CONN_HIF_ON     0x18007000UL
++#define CONN_COCLOCK    0x180C1200UL
 +#define CONSYS_EMI_BASE 0x41000000UL
 +#define CONSYS_EMI_SIZE 0x00400000UL
 +
@@ -1089,6 +1057,11 @@ index 0000000..02a8cce
 +#define VCN28_CON0      0x1B88u
 +#define VCN28_OP_EN     0x1B8Au
 +#define VCN28_OP_CFG    0x1B90u
++#define PMIC_TOP_SPI_CON1 0x044Au
++#define PMIC_DCXO_CW00    0x0788u
++#define PMIC_DCXO_CW00_SET 0x078Au
++#define PMIC_SRCLKEN_IN3_EN (1u << 0)
++#define PMIC_XO2_MODE_MASK (3u << 3)
 +
 +#define SPM_PWRON_EN    0x000u
 +#define SPM_PWR_CTRL    0x32Cu
@@ -1118,6 +1091,10 @@ index 0000000..02a8cce
 +#define ROM_DELSEL_OFF  0x114u
 +#define SW_IRQ_OFF      0x150u
 +#define HIF_RREADY      0x154u
++#define COCLOCK_ACK_ENABLE 0x004u
++#define COCLOCK_ACK_ENABLE_BIT (1u << 0)
++#define PWRAP_DCXO_ENABLE 0x188u
++#define PWRAP_DCXO_CONN_ENABLE (1u << 1)
 +
 +struct angelican_mmio {
 +    uintptr_t physical;
@@ -1135,6 +1112,7 @@ index 0000000..02a8cce
 +    { CONN_MCU_BASE, 0x1000u, 0 },
 +    { CONN_HIF_ON, 0x1000u, 0 },
 +    { CONN_MISC_OFF, 0x1000u, 0 },
++    { 0x180C1000UL, 0x1000u, 0 },
 +    { CONSYS_EMI_BASE, CONSYS_EMI_SIZE, 0 },
 +};
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -1268,6 +1246,26 @@ index 0000000..02a8cce
 +}
 +
 +static int
++ang_pmic_read(uint16_t address, uint16_t *value)
++{
++    int error;
++
++    angelican_pwrap_lock_acquire();
++    error = ang_pmic_wait(WACS_IDLE);
++    if (error == 0) {
++        ang_write(PWRAP_BASE + WACS2_CMD, (uint32_t)(address >> 1) << 16);
++        error = ang_pmic_wait(WACS_WFVLDCLR);
++    }
++    if (error == 0) {
++        *value = (uint16_t)ang_read(PWRAP_BASE + WACS2_RDATA);
++        ang_write(PWRAP_BASE + WACS2_VLDCLR, 1u);
++        error = ang_pmic_wait(WACS_IDLE);
++    }
++    angelican_pwrap_lock_release();
++    return error;
++}
++
++static int
 +ang_pmic_update(uint16_t address, uint16_t mask, uint16_t value)
 +{
 +    uint16_t old_value;
@@ -1306,17 +1304,40 @@ index 0000000..02a8cce
 +        (error = ang_pmic_update(VCN33_BT_CON0, 1u, 1u)) != 0)
 +        return error;
 +
-+    /* VCN28 uses the software-controlled mode for this platform. */
-+    if ((error = ang_pmic_update(VCN28_OP_EN, 2u, 2u)) != 0 ||
-+        (error = ang_pmic_update(VCN28_OP_CFG, 2u, 0u)) != 0 ||
-+        (error = ang_pmic_update(VCN28_CON0, 1u, 1u)) != 0)
-+        return error;
-+
-+    /* CONNSYS interface pinmux. */
++    /* CONNSYS interface pinmux must be configured before clkbuf setup. */
 +    ang_write(GPIO_BASE + 0x3F0u,
 +        (ang_read(GPIO_BASE + 0x3F0u) & 0xFFFFFF88u) | 0x11u);
 +    ang_write(GPIO_BASE + 0x3E0u,
 +        (ang_read(GPIO_BASE + 0x3E0u) & 0x8888888Fu) | 0x11111110u);
++    delay(150);
++
++    /* WMT_SOC.cfg has co_clock_flag=1 on Angelican. Configure XO_WCN before
++     * powering CONNSYS, matching the MT6765 clkbuf driver sequence. */
++    if ((error = ang_pmic_write(PMIC_DCXO_CW00_SET, 3u << 3)) != 0 ||
++        (error = ang_pmic_update(PMIC_TOP_SPI_CON1,
++            PMIC_SRCLKEN_IN3_EN, PMIC_SRCLKEN_IN3_EN)) != 0)
++        return error;
++    ang_write(PWRAP_BASE + PWRAP_DCXO_ENABLE,
++        ang_read(PWRAP_BASE + PWRAP_DCXO_ENABLE) | PWRAP_DCXO_CONN_ENABLE);
++
++    uint16_t xo_mode, srclken;
++    if ((error = ang_pmic_read(PMIC_DCXO_CW00, &xo_mode)) != 0 ||
++        (error = ang_pmic_read(PMIC_TOP_SPI_CON1, &srclken)) != 0)
++        return error;
++    printf("ANGELICAN CONNSYS: XO_WCN mode=%#x srclken=%#x dcxo=%#x\n",
++        xo_mode, srclken, ang_read(PWRAP_BASE + PWRAP_DCXO_ENABLE));
++    if ((xo_mode & PMIC_XO2_MODE_MASK) != (3u << 3) ||
++        (srclken & PMIC_SRCLKEN_IN3_EN) == 0 ||
++        (ang_read(PWRAP_BASE + PWRAP_DCXO_ENABLE) &
++            PWRAP_DCXO_CONN_ENABLE) == 0)
++        return ENXIO;
++
++    /* Co-clock operation disables VCN28 HW0 control before enabling the
++     * rail through its software-controlled enable bit. */
++    if ((error = ang_pmic_update(VCN28_OP_EN, 2u, 0u)) != 0 ||
++        (error = ang_pmic_update(VCN28_OP_CFG, 2u, 0u)) != 0 ||
++        (error = ang_pmic_update(VCN28_CON0, 1u, 1u)) != 0)
++        return error;
 +    delay(150);
 +
 +    ang_write(RGU_BASE + RGU_CPU_SW_RST,
@@ -1410,6 +1431,10 @@ index 0000000..02a8cce
 +    ang_write(CONN_MCU_BASE + ROM_DELSEL_OFF, (value & 0xFFFF0000u) | 0x17u);
 +    ang_write(CONN_MCU_BASE + SW_IRQ_OFF,
 +        ang_read(CONN_MCU_BASE + SW_IRQ_OFF) | (1u | (1u << 15) | (1u << 21)));
++    ang_write(CONN_COCLOCK + COCLOCK_ACK_ENABLE,
++        ang_read(CONN_COCLOCK + COCLOCK_ACK_ENABLE) &
++            ~COCLOCK_ACK_ENABLE_BIT);
++    printf("ANGELICAN CONNSYS: co-clock ACK disabled\n");
 +}
 +
 +int
@@ -1462,23 +1487,19 @@ index 0000000..02a8cce
 +    ang_write(CONN_HIF_ON + HIF_RREADY,
 +        ang_read(CONN_HIF_ON + HIF_RREADY) & ~(1u << 1));
 +
-+    error = angelican_wmt_load_mcu_patch(soc1_0_patch_mcu_1_1_hdr_bin,
-+        soc1_0_patch_mcu_1_1_hdr_size);
-+    if (error != 0)
-+        goto failed;
 +    g_connsys_started = true;
-+    printf("ANGELICAN CONNSYS: Bluetooth/MCU firmware loaded\n");
++    printf("ANGELICAN CONNSYS: MCU firmware loaded\n");
 +    return 0;
 +
 +failed:
-+    printf("ANGELICAN CONNSYS: Bluetooth firmware init failed (%d)\n", error);
++    printf("ANGELICAN CONNSYS: init failed (%d)\n", error);
 +    return error;
 +}
 +
 +#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
 diff --git a/bsd/dev/connsys/angelican_connsys.h b/bsd/dev/connsys/angelican_connsys.h
 new file mode 100644
-index 0000000..7534940
+index 0000000..90e8a1d
 --- /dev/null
 +++ b/bsd/dev/connsys/angelican_connsys.h
 @@ -0,0 +1,16 @@
@@ -1489,7 +1510,7 @@ index 0000000..7534940
 +#include <stdint.h>
 +
 +int angelican_connsys_init(void);
-+int angelican_wmt_load_mcu_patch(const uint8_t *image, size_t size);
++int angelican_bluetooth_firmware_init(void);
 +int angelican_wmt_bt_enable(void);
 +int angelican_wmt_hci_recv(uint8_t *payload, size_t capacity,
 +    size_t *length, uint32_t timeout_ms);
@@ -1500,10 +1521,10 @@ index 0000000..7534940
 +#endif /* _BSD_DEV_CONNSYS_ANGELICAN_CONNSYS_H_ */
 diff --git a/bsd/dev/connsys/angelican_wmt.c b/bsd/dev/connsys/angelican_wmt.c
 new file mode 100644
-index 0000000..7847de1
+index 0000000..1e967af
 --- /dev/null
 +++ b/bsd/dev/connsys/angelican_wmt.c
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,518 @@
 +#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
 +
 +#include <stdint.h>
@@ -1511,6 +1532,7 @@ index 0000000..7847de1
 +#include <sys/systm.h>
 +#include <kern/clock.h>
 +#include "angelican_connsys.h"
++#include "../firmware/soc1_0_patch_mcu_1_1_hdr.h"
 +
 +static void ang_delay_ms(uint32_t ms) { while (ms--) delay(1000); }
 +static void ang_log_hex(const char *label, unsigned long value) { printf("ANGELICAN BT WMT: %s=%#lx\n", label, value); }
@@ -2011,6 +2033,13 @@ index 0000000..7847de1
 +    }
 +    ang_log_str("wmt", "cal ok");
 +    return 0;
++}
++
++int
++angelican_bluetooth_firmware_init(void)
++{
++	return angelican_wmt_load_mcu_patch(soc1_0_patch_mcu_1_1_hdr_bin,
++	    soc1_0_patch_mcu_1_1_hdr_size);
 +}
 +
 +#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
@@ -128253,161 +128282,3 @@ index 0000000..0ee6f89
 +static const size_t soc1_0_ram_wifi_1_1_hdr_size = sizeof(soc1_0_ram_wifi_1_1_hdr_bin);
 +
 +#endif /* SOC1_0_RAM_WIFI_1_1_HDR_BIN_INCLUDED */
-diff --git a/iokit/Kernel/arm/AngelicanBluetooth.cpp b/iokit/Kernel/arm/AngelicanBluetooth.cpp
-new file mode 100644
-index 0000000..4c07a58
---- /dev/null
-+++ b/iokit/Kernel/arm/AngelicanBluetooth.cpp
-@@ -0,0 +1,99 @@
-+/*
-+ * Publish the controller service that iOS's Bluetooth stack locates by name.
-+ * CONNSYS bring-up and controller-address discovery happen before this helper
-+ * is called from the BSD transport initializer.
-+ */
-+#include <pexpert/arm64/board_config.h>
-+
-+#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
-+
-+#include <IOKit/IOLib.h>
-+#include <IOKit/IOPlatformExpert.h>
-+#include <IOKit/IOService.h>
-+#include <libkern/c++/OSData.h>
-+#include <stdint.h>
-+
-+class AngelicanBluetooth : public IOService {
-+	OSDeclareDefaultStructors(AngelicanBluetooth);
-+};
-+
-+#define super IOService
-+OSDefineMetaClassAndStructors(AngelicanBluetooth, IOService);
-+
-+static AngelicanBluetooth *gAngelicanBluetoothNode;
-+
-+extern "C" bool
-+AngelicanBluetoothNode(const uint8_t address[6])
-+{
-+	IOService *platform = IOService::getPlatform();
-+	AngelicanBluetooth *node;
-+	OSData *data;
-+
-+	if (address == NULL) {
-+		return false;
-+	}
-+	if (gAngelicanBluetoothNode != NULL) {
-+		data = OSData::withBytes(address, 6);
-+		if (data == NULL) {
-+			return false;
-+		}
-+		bool result = gAngelicanBluetoothNode->setProperty("local-mac-address", data);
-+		data->release();
-+		return result;
-+	}
-+	if (platform == NULL) {
-+		return false;
-+	}
-+	if ((node = OSTypeAlloc(AngelicanBluetooth)) == NULL) {
-+		return false;
-+	}
-+	if (!node->init() || !node->attach(platform)) {
-+		node->release();
-+		return false;
-+	}
-+	node->setName("bluetooth");
-+	if (!node->start(platform)) {
-+		node->detach(platform);
-+		node->release();
-+		return false;
-+	}
-+	data = OSData::withBytes(address, 6);
-+	if (data == NULL) {
-+		node->stop(platform);
-+		node->detach(platform);
-+		node->release();
-+		return false;
-+	}
-+	if (!node->setProperty("local-mac-address", data)) {
-+		data->release();
-+		node->stop(platform);
-+		node->detach(platform);
-+		node->release();
-+		return false;
-+	}
-+	data->release();
-+	/* These are numeric registry properties; raw OSData does not match them. */
-+	if (!node->setProperty("transport-encoding", (uint64_t)3, 32) ||
-+	    !node->setProperty("transport-speed", (uint64_t)3000000, 32)) {
-+		node->stop(platform);
-+		node->detach(platform);
-+		node->release();
-+		return false;
-+	}
-+	node->registerService();
-+	gAngelicanBluetoothNode = node;
-+	IOLog("ANGELICAN BT: service \"bluetooth\" registered, address published\n");
-+	return true;
-+}
-+
-+extern "C" void
-+AngelicanBluetoothNodeRemove(void)
-+{
-+	if (gAngelicanBluetoothNode != NULL) {
-+		gAngelicanBluetoothNode->terminate(kIOServiceSynchronous);
-+		gAngelicanBluetoothNode->release();
-+		gAngelicanBluetoothNode = NULL;
-+	}
-+}
-+
-+#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
-diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index 4eba83e..d6ebd58 100644
---- a/iokit/bsddev/IOKitBSDInit.cpp
-+++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -35,6 +35,7 @@
- #include <IOKit/IOPlatformExpert.h>
- #include <IOKit/IOUserClient.h>
- #include <libkern/c++/OSAllocation.h>
-+#include <pexpert/arm64/board_config.h>
- 
- extern "C" {
- #include <libkern/amfi/amfi.h>
-@@ -106,11 +107,28 @@ static void IOOpenPolledCoreFile(thread_call_param_t __unused, thread_call_param
- thread_call_t corefile_open_call = NULL;
- #endif
- 
-+#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
-+extern "C" int angelican_bluetooth_init(void);
-+#endif
-+
- kern_return_t
- IOKitBSDInit( void )
- {
- 	IOService::publishResource("IOBSD");
- 
-+#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
-+	/*
-+	 * Bluetooth is a board service, not a side effect of choosing one of the
-+	 * Angelican storage root devices. Start it at the common IOKit/BSD handoff
-+	 * so alternate root-device paths still bring up the controller. The eMMC
-+	 * and SD hooks also call this idempotent initializer as a fallback.
-+	 */
-+	int bluetooth_error = angelican_bluetooth_init();
-+	if (bluetooth_error != 0) {
-+		IOLog("ANGELICAN BT: common startup failed (%d)\n", bluetooth_error);
-+	}
-+#endif
-+
- #if IOPOLLED_COREFILE
- 	corefile_open_call = thread_call_allocate_with_options(IOOpenPolledCoreFile, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
- #endif
-diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
-index 87083ca..670b34c 100644
---- a/iokit/conf/files.arm64
-+++ b/iokit/conf/files.arm64
-@@ -15,6 +15,7 @@ iokit/Kernel/arm/AngelicanKeyStore.cpp                               optional io
- iokit/Kernel/arm/AngelicanWatchdog.cpp                               optional iokitcpp
- iokit/Kernel/arm/AngelicanSurface.cpp                                optional iokitcpp
- iokit/Kernel/arm/AngelicanFramebuffer.cpp                            optional iokitcpp
-+iokit/Kernel/arm/AngelicanBluetooth.cpp                               optional iokitcpp
- iokit/Kernel/arm/hid/AngelicanHID.cpp                                optional iokitcpp
- iokit/Kernel/arm/hid/IOHIDEvent.cpp                                  optional iokitcpp
- iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                      optional iokitcpp
