@@ -14,10 +14,10 @@ index 1a35e10..3a5caa6 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/angelican_bluetooth.c b/bsd/dev/angelican_bluetooth.c
 new file mode 100644
-index 0000000..61334ad
+index 0000000..c9b8689
 --- /dev/null
 +++ b/bsd/dev/angelican_bluetooth.c
-@@ -0,0 +1,867 @@
+@@ -0,0 +1,901 @@
 +/*
 + * Angelican MT6765 Bluetooth controller bring-up for iOS's Bluetooth stack.
 + * CONNSYS/WMT owns the hardware transport; the IOKit side publishes the
@@ -59,6 +59,7 @@ index 0000000..61334ad
 +#define ANG_BT_PACKET_MAX 2048u
 +#define ANG_BT_QUEUE_SLOTS 32u
 +#define ANG_BT_CONTROL_MAX 2048u
++#define ANG_BT_PBUF_COUNT 128u
 +#define ANG_BT_CTL_UUID 0x40105412u
 +#define ANG_BT_CTL_TIOCGETA 0x40487413u
 +#define ANG_BT_CTL_TIOCSETA 0x80487414u
@@ -301,10 +302,16 @@ index 0000000..61334ad
 +	kern_nexus_t nexus, __unused nexus_port_t port, __unused kern_channel_t channel,
 +	void **context)
 +{
-+	errno_t error = kern_nexus_get_pbufpool(nexus, &g_bt_tx_pool, &g_bt_rx_pool);
++	kern_pbufpool_t tx_pool = NULL, rx_pool = NULL;
++	errno_t error = kern_nexus_get_pbufpool(nexus, &tx_pool, &rx_pool);
 +	*context = NULL;
 +	if (error != 0) return error;
-+	return (g_bt_tx_pool != NULL && g_bt_rx_pool != NULL) ? 0 : ENOMEM;
++	if (tx_pool == NULL || rx_pool == NULL) return ENOMEM;
++	lck_mtx_lock(&g_bluetooth_lock);
++	g_bt_tx_pool = tx_pool;
++	g_bt_rx_pool = rx_pool;
++	lck_mtx_unlock(&g_bluetooth_lock);
++	return 0;
 +}
 +
 +static errno_t
@@ -494,6 +501,7 @@ index 0000000..61334ad
 +		.nxpi_tx_doorbell = NULL
 +	};
 +	struct kern_nexus_init instance = { .nxi_version = KERN_NEXUS_CURRENT_VERSION };
++	struct kern_pbufpool_init pool_init;
 +	nexus_attr_t attributes = NULL;
 +	errno_t error;
 +
@@ -501,6 +509,21 @@ index 0000000..61334ad
 +	    (const uint8_t *)"angelican_bluetooth", &domain, sizeof(domain), &g_bt_domain_uuid);
 +	if (error != 0) return error;
 +	if ((error = kern_nexus_controller_create(&g_bt_nexus_controller)) != 0) goto failed;
++	bzero(&pool_init, sizeof(pool_init));
++	pool_init.kbi_version = KERN_PBUFPOOL_CURRENT_VERSION;
++	pool_init.kbi_flags = KBIF_VIRTUAL_DEVICE | KBIF_QUANTUM;
++	pool_init.kbi_packets = ANG_BT_PBUF_COUNT;
++	pool_init.kbi_bufsize = ANG_BT_PACKET_MAX;
++	pool_init.kbi_buf_seg_size = ANG_BT_PACKET_MAX;
++	pool_init.kbi_max_frags = 1;
++	strlcpy((char *)pool_init.kbi_name, "com.apple.kpipe.angelican_bluetooth",
++	    sizeof(pool_init.kbi_name));
++	if ((error = kern_pbufpool_create(&pool_init, &g_bt_tx_pool, NULL)) != 0) {
++		printf("ANGELICAN BT: H4BC packet-pool creation failed (%d)\n", error);
++		goto failed;
++	}
++	instance.nxi_tx_pbufpool = g_bt_tx_pool;
++	instance.nxi_rx_pbufpool = g_bt_tx_pool;
 +	if ((error = kern_nexus_attr_create(&attributes)) != 0) goto failed;
 +	if ((error = kern_nexus_attr_set(attributes, NEXUS_ATTR_ANONYMOUS, 1)) != 0 ||
 +	    (error = kern_nexus_attr_set(attributes, NEXUS_ATTR_TX_RINGS, 1)) != 0 ||
@@ -527,6 +550,11 @@ index 0000000..61334ad
 +	if (g_bt_nexus_controller != NULL) {
 +		kern_nexus_controller_destroy(g_bt_nexus_controller);
 +		g_bt_nexus_controller = NULL;
++	}
++	if (g_bt_tx_pool != NULL) {
++		kern_pbufpool_destroy(g_bt_tx_pool);
++		g_bt_tx_pool = NULL;
++		g_bt_rx_pool = NULL;
 +	}
 +	if (!uuid_is_null(g_bt_domain_uuid)) {
 +		(void)kern_nexus_deregister_domain_provider(g_bt_domain_uuid);
@@ -789,6 +817,11 @@ index 0000000..61334ad
 +		(void)kern_nexus_deregister_domain_provider(g_bt_domain_uuid);
 +		uuid_clear(g_bt_domain_uuid);
 +	}
++	if (g_bt_tx_pool != NULL) {
++		kern_pbufpool_destroy(g_bt_tx_pool);
++		g_bt_tx_pool = NULL;
++		g_bt_rx_pool = NULL;
++	}
 +	ang_bt_nodes_remove();
 +}
 +
@@ -869,7 +902,7 @@ index 0000000..61334ad
 +	thread_deallocate(thread);
 +
 +	g_bluetooth_started = true;
-+	printf("ANGELICAN BT: controller published for iOS Bluetooth stack\n");
++	printf("ANGELICAN BT: HCI controller and host transport initialized\n");
 +	return 0;
 +}
 +
@@ -878,6 +911,7 @@ index 0000000..61334ad
 +{
 +	int error;
 +
++	printf("ANGELICAN BT: initializer entered\n");
 +	lck_mtx_lock(&g_bluetooth_lock);
 +	error = ang_bluetooth_start_locked();
 +	lck_mtx_unlock(&g_bluetooth_lock);
@@ -907,6 +941,81 @@ index 4545eb1..f18a5ee 100644
  
      return 0;
  }
+diff --git a/bsd/dev/angelican_keys.c b/bsd/dev/angelican_keys.c
+index d2f775f..d4c129c 100644
+--- a/bsd/dev/angelican_keys.c
++++ b/bsd/dev/angelican_keys.c
+@@ -44,6 +44,7 @@
+ #include <sys/systm.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
++#include <kern/locks.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+@@ -118,6 +119,24 @@ static bool g_pmic_valid;
+ static bool g_started;
+ static int g_sleep_chan;
+ 
++static LCK_GRP_DECLARE(angelican_pwrap_grp, "angelican_pwrap");
++static LCK_MTX_DECLARE(angelican_pwrap_lock, &angelican_pwrap_grp);
++
++void angelican_pwrap_lock_acquire(void);
++void angelican_pwrap_lock_release(void);
++
++extern void
++angelican_pwrap_lock_acquire(void)
++{
++    lck_mtx_lock(&angelican_pwrap_lock);
++}
++
++extern void
++angelican_pwrap_lock_release(void)
++{
++    lck_mtx_unlock(&angelican_pwrap_lock);
++}
++
+ /* --------------------------------------------------------- */
+ /* MMIO helpers                                                */
+ /* --------------------------------------------------------- */
+@@ -240,13 +259,15 @@ pwrap_read16(uint16_t address, uint16_t *result)
+ {
+     uint32_t command;
+     uint32_t value;
++    bool success = false;
+ 
+     if (!g_pwrap || !result) {
+         return false;
+     }
+ 
++    angelican_pwrap_lock_acquire();
+     if (!pwrap_wait_idle()) {
+-        return false;
++        goto out;
+     }
+ 
+     command = ((uint32_t)(address >> 1) << 16);
+@@ -262,7 +283,7 @@ pwrap_read16(uint16_t address, uint16_t *result)
+             pwrap_write32(PWRAP_WACS2_VLDCLR, 1);
+         }
+ 
+-        return false;
++        goto out;
+     }
+ 
+     value = pwrap_read32(PWRAP_WACS2_RDATA);
+@@ -270,7 +291,10 @@ pwrap_read16(uint16_t address, uint16_t *result)
+ 
+     pwrap_write32(PWRAP_WACS2_VLDCLR, 1);
+ 
+-    return pwrap_wait_idle();
++    success = pwrap_wait_idle();
++out:
++    angelican_pwrap_lock_release();
++    return success;
+ }
+ 
+ /*
 diff --git a/bsd/dev/angelican_sdcard.c b/bsd/dev/angelican_sdcard.c
 index c5ef16e..b3bc8a8 100644
 --- a/bsd/dev/angelican_sdcard.c
@@ -931,10 +1040,10 @@ index c5ef16e..b3bc8a8 100644
  }
 diff --git a/bsd/dev/connsys/angelican_connsys.c b/bsd/dev/connsys/angelican_connsys.c
 new file mode 100644
-index 0000000..5abce17
+index 0000000..02a8cce
 --- /dev/null
 +++ b/bsd/dev/connsys/angelican_connsys.c
-@@ -0,0 +1,416 @@
+@@ -0,0 +1,432 @@
 +/*
 + * Angelican MT6765 CONNSYS power-up and Bluetooth firmware staging.
 + * Only the shared MCU and Bluetooth ROM patches are installed here; network
@@ -1030,8 +1139,9 @@ index 0000000..5abce17
 +};
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++extern void angelican_pwrap_lock_acquire(void);
++extern void angelican_pwrap_lock_release(void);
 +static bool g_connsys_started;
-+static bool g_connsys_attempted;
 +static bool g_mmio_mapped;
 +
 +static int
@@ -1040,6 +1150,8 @@ index 0000000..5abce17
 +    if (g_mmio_mapped)
 +        return 0;
 +    for (size_t i = 0; i < sizeof(g_mmio) / sizeof(g_mmio[0]); ++i) {
++        if (g_mmio[i].virtual != 0)
++            continue;
 +        /* EMI is reserved RAM, not a register window.  Use write-combining
 +         * mapping so bulk firmware writes do not become uncached byte I/O. */
 +        if (g_mmio[i].physical == CONSYS_EMI_BASE)
@@ -1134,7 +1246,7 @@ index 0000000..5abce17
 +}
 +
 +static int
-+ang_pmic_write(uint16_t address, uint16_t value)
++ang_pmic_write_locked(uint16_t address, uint16_t value)
 +{
 +    int error = ang_pmic_wait(WACS_IDLE);
 +    if (error != 0)
@@ -1145,23 +1257,40 @@ index 0000000..5abce17
 +}
 +
 +static int
++ang_pmic_write(uint16_t address, uint16_t value)
++{
++    int error;
++
++    angelican_pwrap_lock_acquire();
++    error = ang_pmic_write_locked(address, value);
++    angelican_pwrap_lock_release();
++    return error;
++}
++
++static int
 +ang_pmic_update(uint16_t address, uint16_t mask, uint16_t value)
 +{
 +    uint16_t old_value;
-+    int error = ang_pmic_wait(WACS_IDLE);
++    int error;
++
++    angelican_pwrap_lock_acquire();
++    error = ang_pmic_wait(WACS_IDLE);
 +    if (error != 0)
-+        return error;
++        goto out;
 +    ang_write(PWRAP_BASE + WACS2_CMD, (uint32_t)(address >> 1) << 16);
 +    error = ang_pmic_wait(WACS_WFVLDCLR);
 +    if (error != 0)
-+        return error;
++        goto out;
 +    old_value = (uint16_t)ang_read(PWRAP_BASE + WACS2_RDATA);
 +    ang_write(PWRAP_BASE + WACS2_VLDCLR, 1u);
 +    error = ang_pmic_wait(WACS_IDLE);
 +    if (error != 0)
-+        return error;
-+    return ang_pmic_write(address,
++        goto out;
++    error = ang_pmic_write_locked(address,
 +        (uint16_t)((old_value & ~mask) | (value & mask)));
++out:
++    angelican_pwrap_lock_release();
++    return error;
 +}
 +
 +static int
@@ -1289,10 +1418,6 @@ index 0000000..5abce17
 +    int error;
 +    if (g_connsys_started)
 +        return 0;
-+    if (g_connsys_attempted)
-+        return ENXIO;
-+    g_connsys_attempted = true;
-+
 +    error = ang_map_resources();
 +    if (error != 0)
 +        goto failed;
@@ -128130,7 +128255,7 @@ index 0000000..0ee6f89
 +#endif /* SOC1_0_RAM_WIFI_1_1_HDR_BIN_INCLUDED */
 diff --git a/iokit/Kernel/arm/AngelicanBluetooth.cpp b/iokit/Kernel/arm/AngelicanBluetooth.cpp
 new file mode 100644
-index 0000000..966660b
+index 0000000..4c07a58
 --- /dev/null
 +++ b/iokit/Kernel/arm/AngelicanBluetooth.cpp
 @@ -0,0 +1,99 @@
@@ -128218,7 +128343,7 @@ index 0000000..966660b
 +	}
 +	node->registerService();
 +	gAngelicanBluetoothNode = node;
-+	IOLog("ANGELICAN BT: service \"bluetooth\" published for bluetoothd\n");
++	IOLog("ANGELICAN BT: service \"bluetooth\" registered, address published\n");
 +	return true;
 +}
 +
