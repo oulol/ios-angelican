@@ -1008,10 +1008,10 @@ index c5ef16e..94e3e90 100644
  }
 diff --git a/bsd/dev/connsys/angelican_connsys.c b/bsd/dev/connsys/angelican_connsys.c
 new file mode 100644
-index 0000000..b29e0cb
+index 0000000..889e14c
 --- /dev/null
 +++ b/bsd/dev/connsys/angelican_connsys.c
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,585 @@
 +/*
 + * Angelican MT6765 CONNSYS power-up and shared MCU firmware staging.
 + * Bluetooth WMT patch loading is performed separately by angelican_bluetooth.c.
@@ -1031,6 +1031,7 @@ index 0000000..b29e0cb
 +#include "angelican_connsys.h"
 +#include "../firmware/soc1_0_ram_bt_1_1_hdr.h"
 +#include "../firmware/soc1_0_ram_mcu_1_1_hdr.h"
++#include "../firmware/soc1_0_ram_wifi_1_1_hdr.h"
 +
 +#define GPIO_BASE       0x10005000UL
 +#define INFRA_BASE      0x10001000UL
@@ -1082,8 +1083,10 @@ index 0000000..b29e0cb
 +#define CONN_MCU_VERSION 0x1D1Eu
 +#define CONN_HW_VERSION  0x8A00u
 +#define EMI_BT_OFFSET   0x00080000u
++#define EMI_WIFI_OFFSET 0x00140000u
 +#define EMI_MCU_OFFSET  0x00000000u
 +#define EMI_BT_BUILD    0x00068300u
++#define EMI_WIFI_BUILD  0x00068310u
 +#define EMI_MCU_BUILD   0x00068320u
 +#define BTIF_BASE       0x1100C000UL
 +#define EMI_MAP_OFF     0x380u
@@ -1211,10 +1214,13 @@ index 0000000..b29e0cb
 +static int
 +ang_pmic_wait(uint32_t wanted)
 +{
-+    for (uint32_t i = 0; i < 100000u; ++i) {
++    for (uint32_t i = 0; i < 20000u; ++i) {
 +        uint32_t value = ang_read(PWRAP_BASE + WACS2_RDATA);
-+        if ((value & (1u << 22)) == 0)
++        if ((value & (1u << 22)) == 0) {
++            printf("ANGELICAN CONNSYS: PWRAP INIT_DONE clear, WACS2_RDATA=%#x\n",
++                value);
 +            return ENXIO;
++        }
 +        uint32_t state = (value >> 16) & 7u;
 +        if (state == wanted)
 +            return 0;
@@ -1329,8 +1335,10 @@ index 0000000..b29e0cb
 +    if ((xo_mode & PMIC_XO2_MODE_MASK) != (3u << 3) ||
 +        (srclken & PMIC_SRCLKEN_IN3_EN) == 0 ||
 +        (ang_read(PWRAP_BASE + PWRAP_DCXO_ENABLE) &
-+            PWRAP_DCXO_CONN_ENABLE) == 0)
++            PWRAP_DCXO_CONN_ENABLE) == 0) {
++        printf("ANGELICAN CONNSYS: XO_WCN readback invalid\n");
 +        return ENXIO;
++    }
 +
 +    /* Co-clock operation disables VCN28 HW0 control before enabling the
 +     * rail through its software-controlled enable bit. */
@@ -1338,7 +1346,22 @@ index 0000000..b29e0cb
 +        (error = ang_pmic_update(VCN28_OP_CFG, 2u, 0u)) != 0 ||
 +        (error = ang_pmic_update(VCN28_CON0, 1u, 1u)) != 0)
 +        return error;
++    /* Match wifi_consys_pmic_prepare(): allow the VCN28 enable to settle. */
 +    delay(150);
++    uint16_t vcn28, vcn28_op, vcn28_cfg;
++    if ((error = ang_pmic_read(VCN28_CON0, &vcn28)) != 0 ||
++        (error = ang_pmic_read(VCN28_OP_EN, &vcn28_op)) != 0 ||
++        (error = ang_pmic_read(VCN28_OP_CFG, &vcn28_cfg)) != 0)
++        return error;
++    printf("ANGELICAN CONNSYS: VCN28_CON0=%#x OP_EN/CFG=%#x/%#x\n",
++        vcn28, vcn28_op, vcn28_cfg);
++    if ((vcn28 & 1u) == 0) {
++        printf("ANGELICAN CONNSYS: VCN28 enable readback failed\n");
++        return ENXIO;
++    }
++    /* wifi_start() has a separate 2 ms domain-settle delay after the
++     * 150 us PMIC enable/readback sequence. */
++    delay(2000);
 +
 +    ang_write(RGU_BASE + RGU_CPU_SW_RST,
 +        ang_read(RGU_BASE + RGU_CPU_SW_RST) | CPU_SW_RST_BIT | CPU_SW_RST_KEY);
@@ -1384,26 +1407,49 @@ index 0000000..b29e0cb
 +}
 +
 +static int
++ang_clear_emi(void)
++{
++    volatile uint8_t *emi = ang_pointer(CONSYS_EMI_BASE);
++
++    if (emi == NULL)
++        return ENXIO;
++
++    for (size_t i = 0; i < CONSYS_EMI_SIZE; ++i) {
++        emi[i] = 0;
++        if ((i & 0xFFFFu) == 0xFFFFu)
++            delay(1);
++    }
++    /* EMI is mapped write-combining/coherent; drain all stores before the
++     * CONNSYS firmware is allowed to consume the staged images. */
++    __asm__ volatile("dsb sy" ::: "memory");
++    return 0;
++}
++
++static int
 +ang_stage_image(const uint8_t *image, size_t size, uint32_t offset,
 +    uint32_t build_time)
 +{
 +    const size_t header_size = 48u;
 +    size_t payload_size;
 +
-+    if (image == NULL || size <= header_size || image[16] != 'A' ||
-+        image[17] != 'L' || image[18] != 'P' || image[19] != 'S' ||
-+        image[20] != 0x8Au || image[21] != 0x00u ||
-+        image[22] != 0x8Au || image[23] != 0x00u)
++    if (image == NULL || size <= header_size)
++        return EINVAL;
++    if (image[16] != 'A' || image[17] != 'L' ||
++        image[18] != 'P' || image[19] != 'S')
 +        return EINVAL;
 +    payload_size = size - header_size;
 +    if (offset > CONSYS_EMI_SIZE ||
 +        payload_size > CONSYS_EMI_SIZE - offset ||
 +        build_time > CONSYS_EMI_SIZE - 16u)
 +        return EOVERFLOW;
-+    /* The staged soc1_0 images target MT6765 (HW/SW IDs 0x8a00). */
-+    if (image[20] != 0x8Au || image[21] != 0x00u ||
-+        image[22] != 0x8Au || image[23] != 0x00u)
++    /* Header IDs are stored big-endian (the reference parses LE then swaps). */
++    uint16_t hw_id = (uint16_t)((uint16_t)image[20] << 8) | image[21];
++    uint16_t sw_id = (uint16_t)((uint16_t)image[22] << 8) | image[23];
++    if (hw_id != CONN_HW_VERSION || sw_id != CONN_HW_VERSION) {
++        printf("ANGELICAN CONNSYS: patch IDs hw=%#x sw=%#x expected=%#x\n",
++            hw_id, sw_id, CONN_HW_VERSION);
 +        return ENODEV;
++    }
 +    int error = ang_copy_to_emi(offset, image + header_size, payload_size);
 +    if (error != 0)
 +        return error;
@@ -1427,6 +1473,9 @@ index 0000000..b29e0cb
 +    value = ang_read(INFRA_BASE + EMI_PERI_MAP_OFF);
 +    ang_write(INFRA_BASE + EMI_PERI_MAP_OFF,
 +        (value & 0xF000FFFFu) | (((0x10003000u >> 24) & 0xFFFu) << 16));
++    printf("ANGELICAN CONNSYS: EMI_MAP=%#x EMI_PERI_MAP=%#x\n",
++        ang_read(INFRA_BASE + EMI_MAP_OFF),
++        ang_read(INFRA_BASE + EMI_PERI_MAP_OFF));
 +    value = ang_read(CONN_MCU_BASE + ROM_DELSEL_OFF);
 +    ang_write(CONN_MCU_BASE + ROM_DELSEL_OFF, (value & 0xFFFF0000u) | 0x17u);
 +    ang_write(CONN_MCU_BASE + SW_IRQ_OFF,
@@ -1441,58 +1490,109 @@ index 0000000..b29e0cb
 +angelican_connsys_init(void)
 +{
 +    int error;
++    const char *stage = "map-resources";
 +    if (g_connsys_started)
 +        return 0;
 +    error = ang_map_resources();
 +    if (error != 0)
 +        goto failed;
++    printf("ANGELICAN CONNSYS: preinit WACS2=%#x SPM=%#x RGU=%#x\n",
++        ang_read(PWRAP_BASE + WACS2_RDATA),
++        ang_read(SPM_BASE + SPM_PWR_CTRL),
++        ang_read(RGU_BASE + RGU_CPU_SW_RST));
++    stage = "power-and-PMIC";
 +    error = ang_power_on();
++    if (error != 0) {
++        printf("ANGELICAN CONNSYS: power/PMIC setup failed (%d)\n", error);
++        goto failed;
++    }
++
++    /* Match wifi_start()'s settle after power-on before the first CONNSYS
++     * register access, then poll the IP version instead of sampling once. */
++    delay(10);
++    stage = "IP-version";
++    uint32_t ip_version = UINT32_MAX;
++    for (unsigned int retry = 0; retry < 10u; ++retry) {
++        ip_version = ang_read(CONN_MISC_OFF + 0x10u);
++        if (ip_version == CONN_IP_VERSION)
++            break;
++        delay(20000);
++    }
++    printf("ANGELICAN CONNSYS: ip_ver=%#x\n", ip_version);
++    if (ip_version != CONN_IP_VERSION) {
++        error = ENXIO;
++        goto failed;
++    }
++
++    stage = "chip-ID/reset";
++    uint32_t hw_version = ang_read(CONN_MCU_BASE) & 0xFFFFu;
++    uint32_t fw_version = ang_read(CONN_MCU_BASE + 4u) & 0xFFFFu;
++    uint32_t reset_state = ang_read(RGU_BASE + RGU_CPU_SW_RST);
++    printf("ANGELICAN CONNSYS: hw=%#x fw=%#x rgu_rst=%#x\n",
++        hw_version, fw_version, reset_state);
++    if (hw_version != CONN_HW_VERSION || fw_version != CONN_HW_VERSION ||
++        (reset_state & CPU_SW_RST_BIT) == 0) {
++        printf("ANGELICAN CONNSYS: pre-stage identity/reset validation failed\n");
++        error = ENXIO;
++        goto failed;
++    }
++
++    /* Match connsysbase: clear the reserved EMI block, then stage the same
++     * BT/WLAN/MCU ROM/RAM image set. WLAN's ROM patch is shared startup
++     * firmware only; no Wi-Fi RAM download or host interface is enabled. */
++    stage = "EMI-clear";
++    error = ang_clear_emi();
 +    if (error != 0)
 +        goto failed;
-+    if (ang_read(CONN_MISC_OFF + 0x10u) != CONN_IP_VERSION) {
-+        error = ENXIO;
-+        goto failed;
-+    }
-+    if ((ang_read(CONN_MCU_BASE) & 0xFFFFu) != CONN_HW_VERSION ||
-+        (ang_read(CONN_MCU_BASE + 4u) & 0xFFFFu) != CONN_HW_VERSION ||
-+        (ang_read(RGU_BASE + RGU_CPU_SW_RST) & CPU_SW_RST_BIT) == 0) {
-+        error = ENXIO;
-+        goto failed;
-+    }
 +
-+    /* Do not clear the whole reserved block: the BT/MCU images and date
-+     * records below fully describe the ranges consumed by this startup path. */
++    stage = "EMI-image-stage";
 +    if ((error = ang_stage_image(soc1_0_ram_bt_1_1_hdr_bin,
 +        soc1_0_ram_bt_1_1_hdr_size, EMI_BT_OFFSET, EMI_BT_BUILD)) != 0 ||
++        (error = ang_stage_image(soc1_0_ram_wifi_1_1_hdr_bin,
++        soc1_0_ram_wifi_1_1_hdr_size, EMI_WIFI_OFFSET, EMI_WIFI_BUILD)) != 0 ||
 +        (error = ang_stage_image(soc1_0_ram_mcu_1_1_hdr_bin,
-+        soc1_0_ram_mcu_1_1_hdr_size, EMI_MCU_OFFSET, EMI_MCU_BUILD)) != 0)
++        soc1_0_ram_mcu_1_1_hdr_size, EMI_MCU_OFFSET, EMI_MCU_BUILD)) != 0) {
++        printf("ANGELICAN CONNSYS: EMI image staging failed (%d)\n", error);
 +        goto failed;
++    }
 +
 +    ang_setup_emi();
-+    ang_write(CONN_HIF_ON + HIF_RREADY,
-+        ang_read(CONN_HIF_ON + HIF_RREADY) | (1u << 1));
++    stage = "MCU-firmware-start";
++    uint32_t rready = ang_read(CONN_HIF_ON + HIF_RREADY);
++    ang_write(CONN_HIF_ON + HIF_RREADY, rready | (1u << 1));
++    printf("ANGELICAN CONNSYS: HIF_RREADY %#x -> %#x\n", rready,
++        ang_read(CONN_HIF_ON + HIF_RREADY));
 +    ang_write(RGU_BASE + RGU_CPU_SW_RST,
 +        (ang_read(RGU_BASE + RGU_CPU_SW_RST) & ~CPU_SW_RST_BIT) | CPU_SW_RST_KEY);
-+    for (unsigned int i = 0; i < 100u; ++i) {
-+        if (ang_read(CONN_MCU_BASE + 0x600u) == CONN_MCU_VERSION)
++    printf("ANGELICAN CONNSYS: RGU reset released=%#x\n",
++        ang_read(RGU_BASE + RGU_CPU_SW_RST));
++    uint32_t mcu_version = 0;
++    for (unsigned int i = 0; i < 11u; ++i) {
++        mcu_version = ang_read(CONN_MCU_BASE + 0x600u);
++        if (mcu_version == CONN_MCU_VERSION)
 +            break;
-+        delay(10000);
++        delay(20000);
 +    }
-+    if (ang_read(CONN_MCU_BASE + 0x600u) != CONN_MCU_VERSION) {
++    printf("ANGELICAN CONNSYS: mcu_ver=%#x\n", mcu_version);
++    if (mcu_version != CONN_MCU_VERSION) {
 +        ang_write(RGU_BASE + RGU_CPU_SW_RST,
 +            ang_read(RGU_BASE + RGU_CPU_SW_RST) | CPU_SW_RST_BIT | CPU_SW_RST_KEY);
++        ang_write(CONN_HIF_ON + HIF_RREADY,
++            ang_read(CONN_HIF_ON + HIF_RREADY) & ~(1u << 1));
 +        error = ETIMEDOUT;
 +        goto failed;
 +    }
 +    ang_write(CONN_HIF_ON + HIF_RREADY,
 +        ang_read(CONN_HIF_ON + HIF_RREADY) & ~(1u << 1));
++    printf("ANGELICAN CONNSYS: HIF_RREADY restored=%#x\n",
++        ang_read(CONN_HIF_ON + HIF_RREADY));
 +
 +    g_connsys_started = true;
 +    printf("ANGELICAN CONNSYS: MCU firmware loaded\n");
 +    return 0;
 +
 +failed:
-+    printf("ANGELICAN CONNSYS: init failed (%d)\n", error);
++    printf("ANGELICAN CONNSYS: init failed at %s (%d)\n", stage, error);
 +    return error;
 +}
 +
