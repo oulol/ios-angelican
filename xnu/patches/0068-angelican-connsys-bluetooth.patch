@@ -14,7 +14,7 @@ index 1a35e10..3a5caa6 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/angelican_bluetooth.c b/bsd/dev/angelican_bluetooth.c
 new file mode 100644
-index 0000000..a58bbfc
+index 0000000..4816c45
 --- /dev/null
 +++ b/bsd/dev/angelican_bluetooth.c
 @@ -0,0 +1,1076 @@
@@ -888,7 +888,7 @@ index 0000000..a58bbfc
 +	if ((opt == ANG_BT_CTL_TIOCSETA || opt == ANG_BT_CTL_TIOCSETAW ||
 +	    opt == ANG_BT_CTL_TIOCSETAF) && data != NULL) {
 +		lck_mtx_lock(&g_bluetooth_lock);
-+		memcpy(g_bt_bluetool_termios, data,
++		memcpy(&g_bt_bluetool_termios, data,
 +		    MIN(length, sizeof(g_bt_bluetool_termios)));
 +		lck_mtx_unlock(&g_bluetooth_lock);
 +	}
@@ -903,7 +903,7 @@ index 0000000..a58bbfc
 +	if (opt == ANG_BT_CTL_TIOCGETA && data != NULL) {
 +		size_t copy_length = MIN(*length, sizeof(g_bt_bluetool_termios));
 +		lck_mtx_lock(&g_bluetooth_lock);
-+		memcpy(data, g_bt_bluetool_termios, copy_length);
++		memcpy(data, &g_bt_bluetool_termios, copy_length);
 +		lck_mtx_unlock(&g_bluetooth_lock);
 +		*length = copy_length;
 +	} else {
