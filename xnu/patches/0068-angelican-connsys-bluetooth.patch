@@ -128773,7 +128773,7 @@ index 0000000..0ee6f89
 +#endif /* SOC1_0_RAM_WIFI_1_1_HDR_BIN_INCLUDED */
 diff --git a/iokit/Kernel/arm/AngelicanBluetooth.cpp b/iokit/Kernel/arm/AngelicanBluetooth.cpp
 new file mode 100644
-index 0000000..5b695a7
+index 0000000..6414ace
 --- /dev/null
 +++ b/iokit/Kernel/arm/AngelicanBluetooth.cpp
 @@ -0,0 +1,50 @@
@@ -128800,7 +128800,7 @@ index 0000000..5b695a7
 +	if (address == NULL) return false;
 +	if (g_angelican_bluetooth_service != NULL) return true;
 +
-+	IOService *platform = IOService::getPlatform();
++	IOPlatformExpert *platform = IOService::getPlatform();
 +	if (platform == NULL) return false;
 +
 +	AngelicanBluetooth *service = OSTypeAlloc(AngelicanBluetooth);
