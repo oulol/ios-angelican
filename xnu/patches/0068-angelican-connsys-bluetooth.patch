@@ -14,13 +14,14 @@ index 1a35e10..3a5caa6 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/angelican_bluetooth.c b/bsd/dev/angelican_bluetooth.c
 new file mode 100644
-index 0000000..4816c45
+index 0000000..29567f6
 --- /dev/null
 +++ b/bsd/dev/angelican_bluetooth.c
-@@ -0,0 +1,1076 @@
+@@ -0,0 +1,1248 @@
 +/*
 + * Angelican MT6765 Bluetooth controller transport and WMT bring-up.
-+ * The Bluetooth registry node is supplied by the board configuration.
++ * The Bluetooth registry service is created at runtime from the controller
++ * address.
 + */
 +#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
 +
@@ -37,6 +38,7 @@ index 0000000..4816c45
 +#include <sys/conf.h>
 +#include <sys/uio.h>
 +#include <sys/ttycom.h>
++#include <sys/sys_domain.h>
 +#include <miscfs/devfs/devfs.h>
 +#include <kern/thread.h>
 +#include <kern/locks.h>
@@ -48,6 +50,9 @@ index 0000000..4816c45
 +#include "connsys/angelican_connsys.h"
 +
 +static bool g_bluetooth_started;
++extern bool angelican_bluetooth_publish(const uint8_t *address);
++static uint8_t g_bt_address[6];
++static bool g_bt_have_address;
 +static LCK_GRP_DECLARE(g_bluetooth_lock_group, "angelican_bluetooth");
 +static LCK_MTX_DECLARE(g_bluetooth_lock, &g_bluetooth_lock_group);
 +
@@ -92,6 +97,9 @@ index 0000000..4816c45
 +static uint32_t g_bt_client_unit;
 +static bool g_bt_channel_open;
 +static bool g_bt_tx_waiting;
++static uint32_t g_bt_hci_tx_logs, g_bt_hci_rx_logs;
++static uint8_t g_bt_last_vsc_sub;
++static uint32_t g_bt_quirk_logs;
 +static uint8_t g_bt_control_pending[ANG_BT_PACKET_MAX];
 +static size_t g_bt_control_pending_length;
 +static struct ang_bt_user_termios g_bt_bluetool_termios = {
@@ -218,28 +226,63 @@ index 0000000..4816c45
 +	uint8_t event[80];
 +	size_t event_length;
 +
++	if (return_length != NULL) {
++		*return_length = 0;
++	}
++	if (return_params == NULL && return_capacity != 0u) {
++		return EINVAL;
++	}
 +	if (angelican_wmt_hci_send(command, sizeof(command)) != 0) {
 +		return EIO;
 +	}
 +	for (unsigned int attempt = 0; attempt < 16u; ++attempt) {
-+		if (angelican_wmt_hci_recv(event, sizeof(event), &event_length,
-+		    2000u) != 0) {
++		int receive_error;
++
++		event_length = 0;
++		receive_error = angelican_wmt_hci_recv(event, sizeof(event),
++		    &event_length, 2000u);
++		if (receive_error != 0) {
++			printf("ANGELICAN BT: HCI command %#06x receive failed (%d)\n",
++			    opcode, receive_error);
 +			return ETIMEDOUT;
 +		}
 +		/* The in-tree MT6765 BTIF test observes vendor event packets tagged
 +		 * 0x02; accept those for bootstrap while also allowing standard H4. */
-+		if (event_length < 7u || (event[0] != 0x04u && event[0] != 0x02u) ||
-+		    event[1] != 0x0Eu || (size_t)event[2] + 3u != event_length ||
++		if (event_length < 3u ||
++		    (event[0] != 0x04u && event[0] != 0x02u) ||
++		    (size_t)event[2] + 3u != event_length) {
++			continue;
++		}
++		if (event[1] == 0x0Fu) {
++			/* Command Status: status, num-command-packets, opcode. */
++			if (event_length != 7u || event[2] != 4u ||
++			    ((uint16_t)event[5] | ((uint16_t)event[6] << 8)) != opcode) {
++				continue;
++			}
++			if (event[3] != 0u) {
++				printf("ANGELICAN BT: HCI command %#06x status %#04x\n",
++				    opcode, event[3]);
++				return EIO;
++			}
++			continue;
++		}
++		if (event[1] != 0x0Eu || event_length < 7u ||
 +		    ((uint16_t)event[4] | ((uint16_t)event[5] << 8)) != opcode) {
 +			continue;
 +		}
 +		/* Command Complete: num-command-packets, opcode, then status. */
 +		if (event[6] != 0u) {
++			printf("ANGELICAN BT: HCI command %#06x completed with status %#04x\n",
++			    opcode, event[6]);
 +			return EIO;
 +		}
 +		size_t data_offset = 7u;
 +		size_t length = event_length - data_offset;
-+		if (length > return_capacity || (length != 0u && return_params == NULL)) {
++		if (length > return_capacity ||
++		    (length != 0u && return_params == NULL)) {
++			printf("ANGELICAN BT: HCI command %#06x returned %lu bytes (capacity %lu)\n",
++			    opcode, (unsigned long)length,
++			    (unsigned long)return_capacity);
 +			return EOVERFLOW;
 +		}
 +		for (size_t i = 0; i < length; ++i) {
@@ -259,7 +302,7 @@ index 0000000..4816c45
 +	static const struct {
 +		uint16_t opcode;
 +		const char *name;
-+		size_t minimum_return_length;
++		size_t return_length;
 +	} probes[] = {
 +		{ 0x1001u, "Read_Local_Version", 8u },
 +		{ 0x1002u, "Read_Local_Supported_Commands", 64u },
@@ -268,20 +311,49 @@ index 0000000..4816c45
 +		{ 0x1009u, "Read_BD_ADDR", 6u },
 +		{ 0x2002u, "LE_Read_Buffer_Size", 3u }
 +	};
-+	uint8_t parameters[64];
++	uint8_t parameters[80];
++	int first_error = 0;
++	unsigned int passed = 0;
 +
++	g_bt_have_address = false;
 +	for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); ++i) {
 +		size_t length = 0;
-+		int error = ang_hci_command(probes[i].opcode, parameters,
++		int error;
++
++		bzero(parameters, sizeof(parameters));
++		error = ang_hci_command(probes[i].opcode, parameters,
 +		    sizeof(parameters), &length);
-+		if (error != 0 || length < probes[i].minimum_return_length) {
-+			printf("ANGELICAN BT: HCI %s probe failed (%d, %lu bytes; need %lu)\n",
-+			    probes[i].name, error, (unsigned long)length,
-+			    (unsigned long)probes[i].minimum_return_length);
-+			return error != 0 ? error : EPROTO;
++		if (error == 0 && length != probes[i].return_length) {
++			printf("ANGELICAN BT: HCI %s returned %lu bytes; expected %lu\n",
++			    probes[i].name, (unsigned long)length,
++			    (unsigned long)probes[i].return_length);
++			error = EPROTO;
++		}
++		if (error != 0) {
++			printf("ANGELICAN BT: HCI %s probe failed (%d)\n",
++			    probes[i].name, error);
++			if (first_error == 0) {
++				first_error = error;
++			}
++			continue;
++		}
++		printf("ANGELICAN BT: HCI %s probe OK (%lu bytes)\n",
++		    probes[i].name, (unsigned long)length);
++		++passed;
++		if (probes[i].opcode == 0x1009u) {
++			/* HCI returns BD_ADDR least significant octet first. */
++			for (unsigned int j = 0; j < 6u; ++j) {
++				g_bt_address[j] = parameters[5u - j];
++			}
++			g_bt_have_address = true;
 +		}
 +	}
-+	return 0;
++	printf("ANGELICAN BT: HCI probes passed %u of %zu\n", passed,
++	    sizeof(probes) / sizeof(probes[0]));
++	if (first_error != 0) {
++		return first_error;
++	}
++	return g_bt_have_address ? 0 : ENXIO;
 +}
 +
 +static unsigned
@@ -302,6 +374,74 @@ index 0000000..4816c45
 +	default:
 +		return 0u;
 +	}
++}
++
++static bool
++ang_bt_is_done_opcode(uint16_t opcode)
++{
++	return (opcode >> 10) == 0x3fu || opcode == 0x0c5bu;
++}
++
++static size_t
++ang_bt_quirk_data_length(uint16_t opcode)
++{
++	if (opcode == 0xfce2u && (g_bt_last_vsc_sub == 0x15u ||
++	    g_bt_last_vsc_sub == 0x36u)) return 16u;
++	if (opcode == 0xfce2u && g_bt_last_vsc_sub == 0x0du) return 8u;
++	if (opcode == 0xfd1bu) return 64u;
++	if (opcode == 0xfd48u) return 1u;
++	return 0u;
++}
++
++/* Adapt only responses that are known to block Apple's initialization on this
++ * MediaTek family. Unknown controller responses remain unchanged. */
++static size_t
++ang_bt_apply_quirks(uint8_t *packet, size_t length)
++{
++	if (length == 7u && packet[0] == 0x04u && packet[1] == 0x0fu &&
++	    packet[2] == 0x04u && packet[3] == 0x01u && packet[4] == 0x01u) {
++		uint16_t opcode = (uint16_t)packet[5] | ((uint16_t)packet[6] << 8);
++		if (ang_bt_is_done_opcode(opcode)) {
++			size_t extra = ang_bt_quirk_data_length(opcode);
++			if (7u + extra > ANG_BT_PACKET_MAX) return 0u;
++			packet[1] = 0x0eu;
++			packet[2] = (uint8_t)(4u + extra);
++			packet[4] = packet[5];
++			packet[5] = packet[6];
++			packet[6] = 0;
++			if (extra != 0u) bzero(packet + 7u, extra);
++			if (opcode == 0xfd1bu) packet[7] = 0x51u;
++			if (g_bt_quirk_logs++ < 32u)
++				printf("ANGELICAN BT: converted unsupported HCI %#06x to success\n", opcode);
++			return 7u + extra;
++		}
++	}
++	if (length >= 7u && packet[0] == 0x04u && packet[1] == 0x0eu &&
++	    packet[6] == 1u &&
++	    (((uint16_t)packet[4] | ((uint16_t)packet[5] << 8)) == 0x0c5bu ||
++	    ang_bt_is_done_opcode((uint16_t)packet[4] |
++	    ((uint16_t)packet[5] << 8)))) {
++		uint16_t opcode = (uint16_t)packet[4] | ((uint16_t)packet[5] << 8);
++		packet[6] = 0u;
++		if (g_bt_quirk_logs++ < 32u)
++			printf("ANGELICAN BT: completed unsupported HCI %#06x locally\n", opcode);
++		return length;
++	}
++	if (length >= 71u && packet[0] == 0x04u && packet[1] == 0x0eu &&
++	    packet[2] == 68u && packet[4] == 0x02u && packet[5] == 0x10u &&
++	    packet[6] == 0u) {
++		/* Return parameters start at byte 7; octets 18, 24 and 25..28
++		 * are the capabilities iOS checks before sending LE setup. */
++		packet[7u + 18u] |= 0x0cu;
++		packet[7u + 24u] |= 0x60u;
++		packet[7u + 25u] |= 0xf7u;
++		packet[7u + 26u] |= 0xffu;
++		packet[7u + 27u] |= 0xffu;
++		packet[7u + 28u] |= 0x7fu;
++		if (g_bt_quirk_logs++ < 32u)
++			printf("ANGELICAN BT: repaired Read_Local_Supported_Commands capabilities\n");
++	}
++	return length;
 +}
 +
 +/* MT6765's WMT test path returns HCI events with a MediaTek 0x02 prefix,
@@ -606,6 +746,7 @@ index 0000000..4816c45
 +ang_bt_control_connect(__unused kern_ctl_ref control, struct sockaddr_ctl *address,
 +	__unused void **context)
 +{
++	char process[32] = "?";
 +	if (address == NULL) return EINVAL;
 +	lck_mtx_lock(&g_bluetooth_lock);
 +	if (g_bt_client_connected) {
@@ -616,7 +757,9 @@ index 0000000..4816c45
 +	g_bt_client_unit = address->sc_unit;
 +	g_bt_control_pending_length = 0;
 +	lck_mtx_unlock(&g_bluetooth_lock);
-+	printf("ANGELICAN BT: H4BC control connected (unit %u)\n", address->sc_unit);
++	proc_selfname(process, sizeof(process));
++	printf("ANGELICAN BT: H4BC control connected by %s (pid %d, unit %u)\n",
++	    process, proc_selfpid(), address->sc_unit);
 +	return 0;
 +}
 +
@@ -957,6 +1100,22 @@ index 0000000..4816c45
 +		}
 +		lck_mtx_unlock(&g_bluetooth_lock);
 +		if (pending_tx && ang_bt_h4_length(outgoing.bytes, outgoing.length) == outgoing.length) {
++			uint16_t opcode = outgoing.length >= 4u && outgoing.bytes[0] == 0x01u ?
++			    (uint16_t)outgoing.bytes[1] | ((uint16_t)outgoing.bytes[2] << 8) : 0u;
++			if (outgoing.length >= 5u && opcode == 0xfce2u)
++				g_bt_last_vsc_sub = outgoing.bytes[4];
++			if (opcode == 0x204au && outgoing.length == 4u) {
++				static const uint8_t list_size[] = {
++					0x04u, 0x0eu, 0x05u, 0x01u, 0x4au, 0x20u, 0x00u, 0x00u
++				};
++				ang_bt_queue_rx(list_size, sizeof(list_size));
++				pending_tx = false;
++				continue;
++			}
++			if (g_bt_hci_tx_logs++ < 96u && (opcode == 0x0c03u ||
++			    (opcode >> 10) == 0x3fu || opcode == 0x0c5bu))
++				printf("ANGELICAN BT: HCI TX %#06x (%u bytes)\n", opcode,
++				    outgoing.length);
 +			int send_error = angelican_wmt_hci_send(outgoing.bytes, outgoing.length);
 +			if (send_error != -3) {
 +				pending_tx = false;
@@ -969,8 +1128,16 @@ index 0000000..4816c45
 +			pending_tx = false;
 +		}
 +		if (angelican_wmt_hci_recv(packet, sizeof(packet), &received, 5u) == 0 &&
-+		    received != 0u && ang_bt_normalize_rx(packet, received))
++		    received != 0u && ang_bt_normalize_rx(packet, received)) {
++			received = ang_bt_apply_quirks(packet, received);
++			if (g_bt_hci_rx_logs++ < 96u && received >= 7u &&
++			    packet[0] == 0x04u &&
++			    (packet[1] == 0x0eu || packet[1] == 0x0fu))
++				printf("ANGELICAN BT: HCI RX event %#04x status %#02x (%u bytes)\n",
++				    packet[1], packet[1] == 0x0fu ? packet[3] : packet[6],
++				    (unsigned)received);
 +			ang_bt_queue_rx(packet, received);
++		}
 +	}
 +}
 +
@@ -1067,6 +1234,11 @@ index 0000000..4816c45
 +	if (error != 0) {
 +		printf("ANGELICAN BT: H4BC host bridge init failed (%d)\n", error);
 +		return error;
++	}
++	if (!g_bt_have_address || !angelican_bluetooth_publish(g_bt_address)) {
++		printf("ANGELICAN BT: runtime bluetooth registry node publication failed\n");
++		ang_bt_host_stop();
++		return ENXIO;
 +	}
 +	thread_t thread = THREAD_NULL;
 +	if (kernel_thread_start(ang_bt_worker, NULL, &thread) != KERN_SUCCESS) {
@@ -128599,3 +128771,71 @@ index 0000000..0ee6f89
 +static const size_t soc1_0_ram_wifi_1_1_hdr_size = sizeof(soc1_0_ram_wifi_1_1_hdr_bin);
 +
 +#endif /* SOC1_0_RAM_WIFI_1_1_HDR_BIN_INCLUDED */
+diff --git a/iokit/Kernel/arm/AngelicanBluetooth.cpp b/iokit/Kernel/arm/AngelicanBluetooth.cpp
+new file mode 100644
+index 0000000..5b695a7
+--- /dev/null
++++ b/iokit/Kernel/arm/AngelicanBluetooth.cpp
+@@ -0,0 +1,50 @@
++/* Runtime Bluetooth registry service for Angelican. */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSData.h>
++
++class AngelicanBluetooth : public IOService {
++	OSDeclareDefaultStructors(AngelicanBluetooth);
++};
++
++OSDefineMetaClassAndStructors(AngelicanBluetooth, IOService);
++
++static AngelicanBluetooth *g_angelican_bluetooth_service;
++
++extern "C" bool
++angelican_bluetooth_publish(const uint8_t *address)
++{
++	if (address == NULL) return false;
++	if (g_angelican_bluetooth_service != NULL) return true;
++
++	IOService *platform = IOService::getPlatform();
++	if (platform == NULL) return false;
++
++	AngelicanBluetooth *service = OSTypeAlloc(AngelicanBluetooth);
++	if (service == NULL || !service->init() || !service->attach(platform)) {
++		if (service != NULL) service->release();
++		return false;
++	}
++
++	OSData *mac = OSData::withBytes(address, 6);
++	bool property_ok = mac != NULL &&
++	    service->setProperty("local-mac-address", mac);
++	if (mac != NULL) mac->release();
++	service->setName("bluetooth");
++	if (!property_ok || !service->start(platform)) {
++		service->detach(platform);
++		service->release();
++		return false;
++	}
++
++	service->registerService();
++	g_angelican_bluetooth_service = service;
++	IOLog("ANGELICAN BT: runtime bluetooth registry node published\n");
++	return true;
++}
++
++#endif
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 87083ca..e0fea72 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -15,6 +15,7 @@ iokit/Kernel/arm/AngelicanKeyStore.cpp                               optional io
+ iokit/Kernel/arm/AngelicanWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/AngelicanSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/AngelicanFramebuffer.cpp                            optional iokitcpp
++iokit/Kernel/arm/AngelicanBluetooth.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/AngelicanHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                      optional iokitcpp
