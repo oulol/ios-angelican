@@ -60,17 +60,38 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
-          # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
+          # Install MacPorts
+          curl -L https://github.com/macports/macports-base/releases/latest/download/MacPorts-2.11.5-15-Sequoia.pkg \
+            -o /tmp/MacPorts.pkg
+          sudo installer -pkg /tmp/MacPorts.pkg -target /
+
+          export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
+          echo "/opt/local/bin:/opt/local/sbin" >> "$GITHUB_PATH"
+
+          # Update MacPorts and install dependencies
+          sudo port -v selfupdate
+          sudo port install jq gum bash cmake ninja
+
+          # build.sh only checks that xcodes exists (Xcode is preinstalled)
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
+
+          # Verify environment
           sw_vers
           ls -d /Applications/Xcode*.app
+
           XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
+
           xcodebuild -version
           xcrun --find iig
+
+          # Verify MacPorts binaries
+          jq --version
+          gum --version
+          cmake --version
+          ninja --version
 
       - name: Build
         working-directory: dxb
