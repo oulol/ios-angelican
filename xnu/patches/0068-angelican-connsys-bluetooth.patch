@@ -128773,16 +128773,17 @@ index 0000000..0ee6f89
 +#endif /* SOC1_0_RAM_WIFI_1_1_HDR_BIN_INCLUDED */
 diff --git a/iokit/Kernel/arm/AngelicanBluetooth.cpp b/iokit/Kernel/arm/AngelicanBluetooth.cpp
 new file mode 100644
-index 0000000..6414ace
+index 0000000..d7ae608
 --- /dev/null
 +++ b/iokit/Kernel/arm/AngelicanBluetooth.cpp
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,51 @@
 +/* Runtime Bluetooth registry service for Angelican. */
 +#include <pexpert/arm64/board_config.h>
 +
 +#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
 +
 +#include <IOKit/IOService.h>
++#include <IOKit/IOPlatformExpert.h>
 +#include <IOKit/IOLib.h>
 +#include <libkern/c++/OSData.h>
 +
