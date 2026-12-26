@@ -14,10 +14,10 @@ index 1a35e10..3a5caa6 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/angelican_bluetooth.c b/bsd/dev/angelican_bluetooth.c
 new file mode 100644
-index 0000000..29567f6
+index 0000000..b06404e
 --- /dev/null
 +++ b/bsd/dev/angelican_bluetooth.c
-@@ -0,0 +1,1248 @@
+@@ -0,0 +1,1251 @@
 +/*
 + * Angelican MT6765 Bluetooth controller transport and WMT bring-up.
 + * The Bluetooth registry service is created at runtime from the controller
@@ -60,7 +60,6 @@ index 0000000..29567f6
 +#define ANG_BT_PACKET_MAX 2048u
 +#define ANG_BT_QUEUE_SLOTS 32u
 +#define ANG_BT_CONTROL_MAX 2048u
-+#define ANG_BT_PBUF_COUNT 128u
 +#define ANG_BT_CTL_UUID 0x40105412u
 +#define ANG_BT_CTL_TIOCGETA 0x40487413u
 +#define ANG_BT_CTL_TIOCSETA 0x80487414u
@@ -487,9 +486,14 @@ index 0000000..29567f6
 +	if (error != 0) return error;
 +	if (tx_pool == NULL || rx_pool == NULL) return ENOMEM;
 +	lck_mtx_lock(&g_bluetooth_lock);
++	if (g_bt_tx_pool != NULL || g_bt_rx_pool != NULL) {
++		lck_mtx_unlock(&g_bluetooth_lock);
++		return EBUSY;
++	}
 +	g_bt_tx_pool = tx_pool;
 +	g_bt_rx_pool = rx_pool;
 +	lck_mtx_unlock(&g_bluetooth_lock);
++	printf("ANGELICAN BT: H4BC pre-connect received TX/RX packet pools\n");
 +	return 0;
 +}
 +
@@ -498,10 +502,16 @@ index 0000000..29567f6
 +	__unused kern_channel_t channel)
 +{
 +	lck_mtx_lock(&g_bluetooth_lock);
++	if (g_bt_channel_open || g_bt_tx_ring == NULL || g_bt_rx_ring == NULL ||
++	    g_bt_tx_pool == NULL || g_bt_rx_pool == NULL) {
++		lck_mtx_unlock(&g_bluetooth_lock);
++		return EBUSY;
++	}
 +	g_bt_rx_head = g_bt_rx_count = g_bt_tx_head = g_bt_tx_count = 0;
 +	g_bt_channel_open = true;
 +	g_bt_tx_waiting = false;
 +	lck_mtx_unlock(&g_bluetooth_lock);
++	printf("ANGELICAN BT: H4BC Skywalk channel connected\n");
 +	return 0;
 +}
 +
@@ -513,7 +523,10 @@ index 0000000..29567f6
 +	g_bt_channel_open = false;
 +	g_bt_tx_waiting = false;
 +	g_bt_rx_head = g_bt_rx_count = g_bt_tx_head = g_bt_tx_count = 0;
++	g_bt_tx_pool = NULL;
++	g_bt_rx_pool = NULL;
 +	lck_mtx_unlock(&g_bluetooth_lock);
++	printf("ANGELICAN BT: H4BC Skywalk channel disconnected\n");
 +}
 +
 +static void
@@ -528,9 +541,14 @@ index 0000000..29567f6
 +	void **context)
 +{
 +	lck_mtx_lock(&g_bluetooth_lock);
-+	if (is_tx) g_bt_tx_ring = ring;
-+	else g_bt_rx_ring = ring;
++	kern_channel_ring_t *ring_pointer = is_tx ? &g_bt_tx_ring : &g_bt_rx_ring;
++	if (*ring_pointer != NULL) {
++		lck_mtx_unlock(&g_bluetooth_lock);
++		return EBUSY;
++	}
++	*ring_pointer = ring;
 +	lck_mtx_unlock(&g_bluetooth_lock);
++	printf("ANGELICAN BT: H4BC %s ring initialized\n", is_tx ? "TX" : "RX");
 +	*context = ring;
 +	return 0;
 +}
@@ -566,8 +584,9 @@ index 0000000..29567f6
 +ang_bt_pipe_sync_tx(__unused kern_nexus_provider_t provider, __unused kern_nexus_t nexus,
 +	kern_channel_ring_t ring, __unused uint32_t flags)
 +{
-+	kern_channel_slot_t slot = kern_channel_get_next_slot(ring, NULL, NULL);
++	kern_channel_slot_t slot;
 +	kern_channel_slot_t last = NULL;
++	slot = kern_channel_get_next_slot(ring, NULL, NULL);
 +
 +	while (slot != NULL) {
 +		kern_packet_t packet = kern_channel_slot_get_packet(ring, slot);
@@ -584,7 +603,7 @@ index 0000000..29567f6
 +			    base[offset] != 0x03u && base[offset] != 0x05u)) {
 +				if (kern_channel_slot_detach_packet(ring, slot, packet) != 0)
 +					break;
-+				if (g_bt_tx_pool != NULL) kern_pbufpool_free(g_bt_tx_pool, packet);
++				kern_pbufpool_free(ring->ckr_pp, packet);
 +				last = slot;
 +				slot = kern_channel_get_next_slot(ring, slot, NULL);
 +				continue;
@@ -605,7 +624,7 @@ index 0000000..29567f6
 +			    base + offset, length);
 +			++g_bt_tx_count;
 +			lck_mtx_unlock(&g_bluetooth_lock);
-+			if (g_bt_tx_pool != NULL) kern_pbufpool_free(g_bt_tx_pool, packet);
++			kern_pbufpool_free(ring->ckr_pp, packet);
 +		}
 +		last = slot;
 +		slot = kern_channel_get_next_slot(ring, slot, NULL);
@@ -651,6 +670,7 @@ index 0000000..29567f6
 +	}
 +	lck_mtx_unlock(&g_bluetooth_lock);
 +	if (last != NULL) kern_channel_advance_slot(ring, last);
++	if (last != NULL) (void)kern_channel_notify(ring, 0);
 +	return 0;
 +}
 +
@@ -680,7 +700,6 @@ index 0000000..29567f6
 +		.nxpi_tx_doorbell = NULL
 +	};
 +	struct kern_nexus_init instance = { .nxi_version = KERN_NEXUS_CURRENT_VERSION };
-+	struct kern_pbufpool_init pool_init;
 +	nexus_attr_t attributes = NULL;
 +	errno_t error;
 +
@@ -688,21 +707,10 @@ index 0000000..29567f6
 +	    (const uint8_t *)"angelican_bluetooth", &domain, sizeof(domain), &g_bt_domain_uuid);
 +	if (error != 0) return error;
 +	if ((error = kern_nexus_controller_create(&g_bt_nexus_controller)) != 0) goto failed;
-+	bzero(&pool_init, sizeof(pool_init));
-+	pool_init.kbi_version = KERN_PBUFPOOL_CURRENT_VERSION;
-+	pool_init.kbi_flags = KBIF_VIRTUAL_DEVICE | KBIF_QUANTUM;
-+	pool_init.kbi_packets = ANG_BT_PBUF_COUNT;
-+	pool_init.kbi_bufsize = ANG_BT_PACKET_MAX;
-+	pool_init.kbi_buf_seg_size = ANG_BT_PACKET_MAX;
-+	pool_init.kbi_max_frags = 1;
-+	strlcpy((char *)pool_init.kbi_name, "com.apple.kpipe.angelican_bluetooth",
-+	    sizeof(pool_init.kbi_name));
-+	if ((error = kern_pbufpool_create(&pool_init, &g_bt_tx_pool, NULL)) != 0) {
-+		printf("ANGELICAN BT: H4BC packet-pool creation failed (%d)\n", error);
-+		goto failed;
-+	}
-+	instance.nxi_tx_pbufpool = g_bt_tx_pool;
-+	instance.nxi_rx_pbufpool = g_bt_tx_pool;
++	/* Let Skywalk create the channel-owned TX/RX pools.  pre_connect receives
++	 * those pools; a single manually shared pool is invalid for H4BC. */
++	instance.nxi_tx_pbufpool = NULL;
++	instance.nxi_rx_pbufpool = NULL;
 +	if ((error = kern_nexus_attr_create(&attributes)) != 0) goto failed;
 +	if ((error = kern_nexus_attr_set(attributes, NEXUS_ATTR_ANONYMOUS, 1)) != 0 ||
 +	    (error = kern_nexus_attr_set(attributes, NEXUS_ATTR_TX_RINGS, 1)) != 0 ||
@@ -730,11 +738,8 @@ index 0000000..29567f6
 +		kern_nexus_controller_destroy(g_bt_nexus_controller);
 +		g_bt_nexus_controller = NULL;
 +	}
-+	if (g_bt_tx_pool != NULL) {
-+		kern_pbufpool_destroy(g_bt_tx_pool);
-+		g_bt_tx_pool = NULL;
-+		g_bt_rx_pool = NULL;
-+	}
++	g_bt_tx_pool = NULL;
++	g_bt_rx_pool = NULL;
 +	if (!uuid_is_null(g_bt_domain_uuid)) {
 +		(void)kern_nexus_deregister_domain_provider(g_bt_domain_uuid);
 +		uuid_clear(g_bt_domain_uuid);
@@ -1191,11 +1196,9 @@ index 0000000..29567f6
 +		(void)kern_nexus_deregister_domain_provider(g_bt_domain_uuid);
 +		uuid_clear(g_bt_domain_uuid);
 +	}
-+	if (g_bt_tx_pool != NULL) {
-+		kern_pbufpool_destroy(g_bt_tx_pool);
-+		g_bt_tx_pool = NULL;
-+		g_bt_rx_pool = NULL;
-+	}
++	/* Channel pbufpools are owned and destroyed by Skywalk. */
++	g_bt_tx_pool = NULL;
++	g_bt_rx_pool = NULL;
 +	ang_bt_nodes_remove();
 +}
 +
