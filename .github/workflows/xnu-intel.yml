@@ -61,7 +61,7 @@ jobs:
       - name: Deps
         run: |
           # Install MacPorts
-          curl -L https://github.com/macports/macports-base/releases/latest/download/MacPorts-2.11.5-15-Sequoia.pkg \
+          curl -L https://github.com/macports/macports-base/releases/download/v2.12.7/MacPorts-2.12.7-15-Sequoia.pkg \
             -o /tmp/MacPorts.pkg
           sudo installer -pkg /tmp/MacPorts.pkg -target /
 
