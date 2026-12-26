@@ -14,10 +14,10 @@ index 1a35e10..3a5caa6 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/angelican_bluetooth.c b/bsd/dev/angelican_bluetooth.c
 new file mode 100644
-index 0000000..b06404e
+index 0000000..372456f
 --- /dev/null
 +++ b/bsd/dev/angelican_bluetooth.c
-@@ -0,0 +1,1251 @@
+@@ -0,0 +1,1280 @@
 +/*
 + * Angelican MT6765 Bluetooth controller transport and WMT bring-up.
 + * The Bluetooth registry service is created at runtime from the controller
@@ -42,6 +42,7 @@ index 0000000..b06404e
 +#include <miscfs/devfs/devfs.h>
 +#include <kern/thread.h>
 +#include <kern/locks.h>
++#include <kern/sched_prim.h>
 +#include <skywalk/os_skywalk_private.h>
 +#include <skywalk/nexus/os_nexus.h>
 +#include <skywalk/packet/os_packet.h>
@@ -96,6 +97,7 @@ index 0000000..b06404e
 +static uint32_t g_bt_client_unit;
 +static bool g_bt_channel_open;
 +static bool g_bt_tx_waiting;
++static uint8_t g_bt_worker_event;
 +static uint32_t g_bt_hci_tx_logs, g_bt_hci_rx_logs;
 +static uint8_t g_bt_last_vsc_sub;
 +static uint32_t g_bt_quirk_logs;
@@ -170,6 +172,15 @@ index 0000000..b06404e
 +		break;
 +	}
 +	return ENOTTY;
++}
++
++/* The BTIF path has no interrupt-backed kick in this port. Wake the carrier
++ * when a producer supplies work; the carrier still uses a bounded receive
++ * timeout while it waits for controller data. */
++static void
++ang_bt_worker_wake(void)
++{
++	wakeup((event_t)&g_bt_worker_event);
 +}
 +static const struct cdevsw g_bt_node_cdevsw = {
 +	.d_open = ang_bt_node_open, .d_close = ang_bt_node_close,
@@ -473,6 +484,7 @@ index 0000000..b06404e
 +		if (g_bt_rx_ring != NULL) (void)kern_channel_notify(g_bt_rx_ring, 0);
 +	}
 +	lck_mtx_unlock(&g_bluetooth_lock);
++	ang_bt_worker_wake();
 +}
 +
 +static errno_t
@@ -586,6 +598,7 @@ index 0000000..b06404e
 +{
 +	kern_channel_slot_t slot;
 +	kern_channel_slot_t last = NULL;
++	bool queued = false;
 +	slot = kern_channel_get_next_slot(ring, NULL, NULL);
 +
 +	while (slot != NULL) {
@@ -623,6 +636,7 @@ index 0000000..b06404e
 +			memcpy(g_bt_txq[tail].bytes,
 +			    base + offset, length);
 +			++g_bt_tx_count;
++			queued = true;
 +			lck_mtx_unlock(&g_bluetooth_lock);
 +			kern_pbufpool_free(ring->ckr_pp, packet);
 +		}
@@ -631,6 +645,8 @@ index 0000000..b06404e
 +	}
 +	if (last != NULL) kern_channel_advance_slot(ring, last);
 +	(void)kern_channel_reclaim(ring);
++	if (queued)
++		ang_bt_worker_wake();
 +	return 0;
 +}
 +
@@ -788,6 +804,7 @@ index 0000000..b06404e
 +	uint8_t input[ANG_BT_CONTROL_MAX];
 +	uint8_t combined[ANG_BT_CONTROL_MAX + ANG_BT_PACKET_MAX];
 +	size_t input_length = 0, combined_length, offset = 0, packet_count = 0;
++	bool queued = false;
 +	errno_t error = 0;
 +	for (mbuf_t part = mbuf; part != NULL; part = mbuf_next(part)) {
 +		size_t length = mbuf_len(part);
@@ -846,11 +863,14 @@ index 0000000..b06404e
 +		offset += expected;
 +		--packet_count;
 +	}
++	queued = offset != 0u;
 +	g_bt_control_pending_length = combined_length - offset;
 +	if (g_bt_control_pending_length != 0u)
 +		memcpy(g_bt_control_pending, combined + offset, g_bt_control_pending_length);
 +	unlock:
 +	lck_mtx_unlock(&g_bluetooth_lock);
++	if (error == 0 && queued)
++		ang_bt_worker_wake();
 +	done:
 +	mbuf_freem(mbuf);
 +	return error;
@@ -1143,6 +1163,15 @@ index 0000000..b06404e
 +				    (unsigned)received);
 +			ang_bt_queue_rx(packet, received);
 +		}
++		/* Avoid spinning while the controller and userland are both idle. The
++		 * producer wakeups above interrupt this short wait when a command is
++		 * queued; the deadline keeps the BTIF receive path self-healing when a
++		 * wakeup races with assert_wait(). */
++		uint64_t deadline;
++		clock_interval_to_deadline(5u, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline((event_t)&g_bt_worker_event,
++		    THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
 +	}
 +}
 +
@@ -128776,10 +128805,10 @@ index 0000000..0ee6f89
 +#endif /* SOC1_0_RAM_WIFI_1_1_HDR_BIN_INCLUDED */
 diff --git a/iokit/Kernel/arm/AngelicanBluetooth.cpp b/iokit/Kernel/arm/AngelicanBluetooth.cpp
 new file mode 100644
-index 0000000..d7ae608
+index 0000000..2ecf55e
 --- /dev/null
 +++ b/iokit/Kernel/arm/AngelicanBluetooth.cpp
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,66 @@
 +/* Runtime Bluetooth registry service for Angelican. */
 +#include <pexpert/arm64/board_config.h>
 +
@@ -128808,17 +128837,31 @@ index 0000000..d7ae608
 +	if (platform == NULL) return false;
 +
 +	AngelicanBluetooth *service = OSTypeAlloc(AngelicanBluetooth);
-+	if (service == NULL || !service->init() || !service->attach(platform)) {
++	uint32_t transport_encoding = 3; /* H4 over the kernel Skywalk transport. */
++	uint32_t transport_speed = 3000000;
++	if (service == NULL || !service->init()) {
 +		if (service != NULL) service->release();
 +		return false;
 +	}
 +
++	service->setName("bluetooth");
 +	OSData *mac = OSData::withBytes(address, 6);
 +	bool property_ok = mac != NULL &&
-+	    service->setProperty("local-mac-address", mac);
++	    service->setProperty("local-mac-address", mac) &&
++	    service->setProperty("transport-encoding", &transport_encoding,
++	    sizeof(transport_encoding)) &&
++	    service->setProperty("transport-speed", &transport_speed,
++	    sizeof(transport_speed));
 +	if (mac != NULL) mac->release();
-+	service->setName("bluetooth");
-+	if (!property_ok || !service->start(platform)) {
++	if (!property_ok) {
++		service->release();
++		return false;
++	}
++	if (!service->attach(platform)) {
++		service->release();
++		return false;
++	}
++	if (!service->start(platform)) {
 +		service->detach(platform);
 +		service->release();
 +		return false;
@@ -128826,7 +128869,8 @@ index 0000000..d7ae608
 +
 +	service->registerService();
 +	g_angelican_bluetooth_service = service;
-+	IOLog("ANGELICAN BT: runtime bluetooth registry node published\n");
++	IOLog("ANGELICAN BT: runtime bluetooth registry node published (H4BC, %u baud)\n",
++	    transport_speed);
 +	return true;
 +}
 +
