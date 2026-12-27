@@ -1,0 +1,424 @@
+diff --git a/iokit/Kernel/arm/hid/AngelicanVibrator.cpp b/iokit/Kernel/arm/hid/AngelicanVibrator.cpp
+new file mode 100644
+index 0000000..a206320
+--- /dev/null
++++ b/iokit/Kernel/arm/hid/AngelicanVibrator.cpp
+@@ -0,0 +1,390 @@
++/*
++ * ANGELICAN: iOS vibrator IOService backed by the verified MT6357 PWRAP path.
++ */
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
++/* MT6357 PWRAP WACS2, ported from the verified Angelican power test. */
++#define ANGELICAN_VIB_PWRAP_PA          0x1000D000u
++#define ANGELICAN_VIB_PWRAP_SIZE        0x1000u
++#define ANGELICAN_VIB_WACS2_CMD         0x0C20u
++#define ANGELICAN_VIB_WACS2_RDATA       0x0C24u
++#define ANGELICAN_VIB_WACS2_VLDCLR      0x0C28u
++#define ANGELICAN_VIB_FSM_SHIFT         16u
++#define ANGELICAN_VIB_FSM_MASK          0x7u
++#define ANGELICAN_VIB_FSM_IDLE          0u
++#define ANGELICAN_VIB_FSM_WFVLDCLR      6u
++#define ANGELICAN_VIB_PWRAP_TIMEOUT     10000u
++#define ANGELICAN_VIB_LDO_CON0          0x1B08u
++#define ANGELICAN_VIB_LDO_OP_EN         0x1B0Au
++#define ANGELICAN_VIB_ENABLE            (1u << 0)
++#define ANGELICAN_VIB_SW_OP_ENABLE      (1u << 0)
++#define ANGELICAN_VIB_DEFAULT_MS        100u
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern "C" void angelican_pwrap_lock_acquire(void);
++extern "C" void angelican_pwrap_lock_release(void);
++
++class AngelicanVibrator : public IOService {
++	OSDeclareDefaultStructors(AngelicanVibrator);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++
++private:
++	static void pulseExpired(OSObject *owner, IOTimerEventSource *sender);
++	IOReturn startPulseLocked(UInt32 durationMS);
++	IOReturn stopPulseLocked(void);
++	volatile uint32_t *fPwrap;
++	IOLock *fLock;
++	IOTimerEventSource *fPulseTimer;
++	bool fPulseActive;
++	uint16_t fOriginalOpEnable;
++	uint16_t fOriginalControl;
++	UInt32 fStopRetries;
++	UInt32 fPulseCount;
++	UInt32 fPatternDurationMS[32];
++	bool fPatternOn[32];
++	UInt32 fPatternCount;
++	UInt32 fPatternIndex;
++	UInt32 fPatternElapsedMS;
++	UInt32 fPatternCycleMS;
++	bool fPatternRepeat;
++	bool fPatternRunning;
++};
++
++OSDefineMetaClassAndStructors(AngelicanVibrator, IOService);
++
++static inline uint32_t
++angelican_haptics_read32(volatile uint32_t *base, unsigned offset)
++{
++	uint32_t value = base[offset / sizeof(uint32_t)];
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return value;
++}
++
++static inline void
++angelican_haptics_write32(volatile uint32_t *base, unsigned offset, uint32_t value)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	base[offset / sizeof(uint32_t)] = value;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static bool
++angelican_haptics_wait_state(volatile uint32_t *base, UInt32 expected)
++{
++	for (UInt32 i = 0; i < ANGELICAN_VIB_PWRAP_TIMEOUT; i++) {
++		uint32_t value = angelican_haptics_read32(base, ANGELICAN_VIB_WACS2_RDATA);
++		UInt32 state = (value >> ANGELICAN_VIB_FSM_SHIFT) & ANGELICAN_VIB_FSM_MASK;
++		if (state == expected) {
++			return true;
++		}
++		if (state == ANGELICAN_VIB_FSM_WFVLDCLR && expected == ANGELICAN_VIB_FSM_IDLE) {
++			angelican_haptics_write32(base, ANGELICAN_VIB_WACS2_VLDCLR, 1);
++		}
++		__asm__ volatile("yield");
++	}
++	return false;
++}
++
++static bool
++angelican_haptics_read16(volatile uint32_t *base, uint16_t address, uint16_t *result)
++{
++	if (!result || !angelican_haptics_wait_state(base, ANGELICAN_VIB_FSM_IDLE)) {
++		return false;
++	}
++	angelican_haptics_write32(base, ANGELICAN_VIB_WACS2_CMD,
++	    (uint32_t)(address >> 1) << 16);
++	if (!angelican_haptics_wait_state(base, ANGELICAN_VIB_FSM_WFVLDCLR)) {
++		if (((angelican_haptics_read32(base, ANGELICAN_VIB_WACS2_RDATA) >>
++		    ANGELICAN_VIB_FSM_SHIFT) & ANGELICAN_VIB_FSM_MASK) == ANGELICAN_VIB_FSM_WFVLDCLR) {
++			angelican_haptics_write32(base, ANGELICAN_VIB_WACS2_VLDCLR, 1);
++			(void)angelican_haptics_wait_state(base, ANGELICAN_VIB_FSM_IDLE);
++		}
++		return false;
++	}
++	*result = (uint16_t)(angelican_haptics_read32(base, ANGELICAN_VIB_WACS2_RDATA) & 0xffffu);
++	angelican_haptics_write32(base, ANGELICAN_VIB_WACS2_VLDCLR, 1);
++	return angelican_haptics_wait_state(base, ANGELICAN_VIB_FSM_IDLE);
++}
++
++static bool
++angelican_haptics_write16(volatile uint32_t *base, uint16_t address, uint16_t value)
++{
++	if (!angelican_haptics_wait_state(base, ANGELICAN_VIB_FSM_IDLE)) {
++		return false;
++	}
++	angelican_haptics_write32(base, ANGELICAN_VIB_WACS2_CMD,
++	    (1u << 31) | ((uint32_t)(address >> 1) << 16) | value);
++	return angelican_haptics_wait_state(base, ANGELICAN_VIB_FSM_IDLE);
++}
++
++bool
++AngelicanVibrator::start(IOService *provider)
++{
++	fPwrap = NULL;
++	fLock = IOLockAlloc();
++	fPulseTimer = NULL;
++	fPulseActive = false;
++	fOriginalOpEnable = 0;
++	fOriginalControl = 0;
++	fStopRetries = 0;
++	fPulseCount = 0;
++	fPatternCount = 0;
++	fPatternIndex = 0;
++	fPatternElapsedMS = 0;
++	fPatternCycleMS = 0;
++	fPatternRepeat = false;
++	fPatternRunning = false;
++	if (!fLock || !IOService::start(provider)) {
++		return false;
++	}
++	fPwrap = (volatile uint32_t *)ml_io_map(ANGELICAN_VIB_PWRAP_PA,
++	    ANGELICAN_VIB_PWRAP_SIZE);
++	if (!fPwrap) {
++		IOLog("ANGELICAN HAPTICS: PWRAP mapping failed; service unavailable\n");
++		return false;
++	}
++	angelican_pwrap_lock_acquire();
++	uint16_t probeValue;
++	bool pwrapReady = angelican_haptics_read16(fPwrap, ANGELICAN_VIB_LDO_CON0, &probeValue);
++	angelican_pwrap_lock_release();
++	if (!pwrapReady) {
++		IOLog("ANGELICAN HAPTICS: PWRAP WACS2 probe failed; service unavailable\n");
++		return false;
++	}
++	fPulseTimer = IOTimerEventSource::timerEventSource(this, &AngelicanVibrator::pulseExpired);
++	IOWorkLoop *workLoop = getWorkLoop();
++	if (!fPulseTimer || !workLoop || workLoop->addEventSource(fPulseTimer) != kIOReturnSuccess) {
++		OSSafeReleaseNULL(fPulseTimer);
++		IOLog("ANGELICAN HAPTICS: timer setup failed\n");
++		return false;
++	}
++	setName("vibrator");
++	setProperty("AngelicanHaptics", "MT6357 PWRAP WACS2 LDO");
++	setProperty("haptics-hardware-ready", kOSBooleanTrue);
++	registerService();
++	IOLog("ANGELICAN HAPTICS: registered IOService named vibrator (MT6357 LDO)\n");
++	return true;
++}
++
++void
++AngelicanVibrator::stop(IOService *provider)
++{
++	if (fPulseTimer) {
++		fPulseTimer->cancelTimeout();
++	}
++	if (fLock) {
++		IOLockLock(fLock);
++		if (fPulseActive) {
++			(void)stopPulseLocked();
++		}
++		IOLockUnlock(fLock);
++	}
++	IOService::stop(provider);
++}
++
++void
++AngelicanVibrator::free(void)
++{
++	if (fPulseTimer) {
++		IOWorkLoop *workLoop = getWorkLoop();
++		if (workLoop) {
++			(void)workLoop->removeEventSource(fPulseTimer);
++		}
++	}
++	OSSafeReleaseNULL(fPulseTimer);
++	if (fLock) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOService::free();
++}
++
++IOReturn
++AngelicanVibrator::startPulseLocked(UInt32 durationMS)
++{
++	if (!fPwrap) {
++		return kIOReturnNotReady;
++	}
++	if (durationMS == 0) {
++		durationMS = ANGELICAN_VIB_DEFAULT_MS;
++	}
++	if (fPulseActive && !stopPulseLocked()) {
++		return kIOReturnError;
++	}
++	fPulseTimer->cancelTimeout();
++	angelican_pwrap_lock_acquire();
++	if (!angelican_haptics_read16(fPwrap, ANGELICAN_VIB_LDO_OP_EN, &fOriginalOpEnable) ||
++	    !angelican_haptics_read16(fPwrap, ANGELICAN_VIB_LDO_CON0, &fOriginalControl)) {
++		angelican_pwrap_lock_release();
++		return kIOReturnError;
++	}
++	if (!angelican_haptics_write16(fPwrap, ANGELICAN_VIB_LDO_OP_EN,
++	    fOriginalOpEnable | ANGELICAN_VIB_SW_OP_ENABLE) ||
++	    !angelican_haptics_write16(fPwrap, ANGELICAN_VIB_LDO_CON0,
++	    fOriginalControl | ANGELICAN_VIB_ENABLE)) {
++		/* Best-effort exact-state rollback on a partial start. */
++		(void)angelican_haptics_write16(fPwrap, ANGELICAN_VIB_LDO_CON0, fOriginalControl);
++		(void)angelican_haptics_write16(fPwrap, ANGELICAN_VIB_LDO_OP_EN, fOriginalOpEnable);
++		angelican_pwrap_lock_release();
++		return kIOReturnError;
++	}
++	angelican_pwrap_lock_release();
++	fPulseActive = true;
++	fStopRetries = 0;
++	fPulseCount++;
++	setProperty("haptics-pulse-count", (uint64_t)fPulseCount, 32);
++	fPulseTimer->setTimeoutMS(durationMS);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AngelicanVibrator::stopPulseLocked(void)
++{
++	if (!fPulseActive) {
++		return kIOReturnSuccess;
++	}
++	fPulseTimer->cancelTimeout();
++	angelican_pwrap_lock_acquire();
++	bool controlOK = angelican_haptics_write16(fPwrap, ANGELICAN_VIB_LDO_CON0, fOriginalControl);
++	bool opEnableOK = angelican_haptics_write16(fPwrap, ANGELICAN_VIB_LDO_OP_EN, fOriginalOpEnable);
++	angelican_pwrap_lock_release();
++	if (controlOK && opEnableOK) {
++		fPulseActive = false;
++		fStopRetries = 0;
++		return kIOReturnSuccess;
++	}
++	if (++fStopRetries <= 10) {
++		fPulseTimer->setTimeoutMS(100);
++	} else {
++		IOLog("ANGELICAN HAPTICS: PMIC restore failed after retries\n");
++	}
++	return kIOReturnError;
++}
++
++void
++AngelicanVibrator::pulseExpired(OSObject *owner, IOTimerEventSource *sender __unused)
++{
++	AngelicanVibrator *self = (AngelicanVibrator *)owner;
++	if (!self->fLock) {
++		return;
++	}
++	IOLockLock(self->fLock);
++	IOReturn result = self->stopPulseLocked();
++	if (result != kIOReturnSuccess) {
++		IOLog("ANGELICAN HAPTICS: timed PMIC restore retry %u failed\n", self->fStopRetries);
++	} else if (self->fPatternRunning) {
++		self->fPatternElapsedMS += self->fPatternDurationMS[self->fPatternIndex];
++		self->fPatternIndex++;
++		if (self->fPatternIndex >= self->fPatternCount) {
++			if (self->fPatternRepeat) {
++				self->fPatternIndex = 0;
++			} else {
++				self->fPatternRunning = false;
++			}
++		}
++		if (self->fPatternRunning) {
++			bool on = self->fPatternOn[self->fPatternIndex];
++			UInt32 duration = self->fPatternDurationMS[self->fPatternIndex];
++			if (on) {
++				result = self->startPulseLocked(duration);
++			} else {
++				self->fPulseTimer->setTimeoutMS(duration);
++			}
++		}
++	}
++	IOLockUnlock(self->fLock);
++}
++
++IOReturn
++AngelicanVibrator::setProperties(OSObject *properties)
++{
++	if (!fLock || !fPwrap || !fPulseTimer) {
++		return kIOReturnNotReady;
++	}
++	if (OSNumber *stop = OSDynamicCast(OSNumber, properties)) {
++		if (stop->unsigned32BitValue() != 0) {
++			return kIOReturnBadArgument;
++		}
++		IOLockLock(fLock);
++		fPatternRunning = false;
++		fPatternCount = 0;
++		IOReturn result = stopPulseLocked();
++		IOLockUnlock(fLock);
++		return result;
++	}
++	OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
++	OSArray *pattern = dictionary ? OSDynamicCast(OSArray, dictionary->getObject("hertz_millisecs")) : NULL;
++	if (!dictionary || !pattern) {
++		return kIOReturnBadArgument;
++	}
++
++	IOLockLock(fLock);
++	fPulseTimer->cancelTimeout();
++	if (fPulseActive && !stopPulseLocked()) {
++		IOLockUnlock(fLock);
++		return kIOReturnError;
++	}
++	fPatternCount = 0;
++	fPatternIndex = 0;
++	fPatternElapsedMS = 0;
++	fPatternCycleMS = 0;
++	fPatternRunning = false;
++	fPatternRepeat = false;
++	OSObject *repeat = dictionary->getObject("repeat");
++	if (repeat == kOSBooleanTrue) {
++		fPatternRepeat = true;
++	} else if (OSNumber *repeatNumber = OSDynamicCast(OSNumber, repeat)) {
++		fPatternRepeat = repeatNumber->unsigned32BitValue() != 0;
++	}
++	for (unsigned int i = 0; i + 1 < pattern->getCount() && fPatternCount < 32; i += 2) {
++		OSObject *state = pattern->getObject(i);
++		OSNumber *duration = OSDynamicCast(OSNumber, pattern->getObject(i + 1));
++		if (!duration) {
++			continue;
++		}
++		uint64_t rawDuration = duration->unsigned64BitValue();
++		UInt32 durationMS = rawDuration == 0 ? 1 : rawDuration > 10000 ? 10000 : (UInt32)rawDuration;
++		bool on = state == kOSBooleanTrue;
++		if (OSDictionary *stateDictionary = OSDynamicCast(OSDictionary, state)) {
++			OSNumber *intensity = OSDynamicCast(OSNumber, stateDictionary->getObject("intensity"));
++			if (intensity) {
++				int64_t fixedIntensity = intensity->numberOfBits() <= 32 ?
++				    (int32_t)intensity->unsigned32BitValue() : (int64_t)intensity->unsigned64BitValue();
++				on = fixedIntensity > 0;
++			}
++		}
++		fPatternDurationMS[fPatternCount] = durationMS;
++		fPatternOn[fPatternCount] = on;
++		fPatternCycleMS += durationMS;
++		fPatternCount++;
++	}
++	IOReturn result = kIOReturnSuccess;
++	if (fPatternCount == 0) {
++		result = kIOReturnBadArgument;
++	} else {
++		fPatternRunning = true;
++		if (fPatternOn[0]) {
++			result = startPulseLocked(fPatternDurationMS[0]);
++		} else {
++			fPulseTimer->setTimeoutMS(fPatternDurationMS[0]);
++		}
++	}
++	IOLockUnlock(fLock);
++	return result;
++}
++#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 5c2eff7..537320f 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -77,6 +77,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = AngelicanHIDTouch;"
+     "   },"
++    "   {"
++    "     'IOClass'         = AngelicanVibrator;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AngelicanVibrator;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index e0fea72..cb5d6d0 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -17,6 +17,7 @@ iokit/Kernel/arm/AngelicanSurface.cpp                                optional io
+ iokit/Kernel/arm/AngelicanFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/AngelicanBluetooth.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/AngelicanHID.cpp                                optional iokitcpp
++iokit/Kernel/arm/hid/AngelicanVibrator.cpp                            optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                      optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp                 optional iokitcpp
