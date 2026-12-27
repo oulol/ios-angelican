@@ -14,10 +14,10 @@ index 1a35e10..3a5caa6 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/angelican_bluetooth.c b/bsd/dev/angelican_bluetooth.c
 new file mode 100644
-index 0000000..372456f
+index 0000000..4a34f64
 --- /dev/null
 +++ b/bsd/dev/angelican_bluetooth.c
-@@ -0,0 +1,1280 @@
+@@ -0,0 +1,1472 @@
 +/*
 + * Angelican MT6765 Bluetooth controller transport and WMT bring-up.
 + * The Bluetooth registry service is created at runtime from the controller
@@ -62,6 +62,7 @@ index 0000000..372456f
 +#define ANG_BT_QUEUE_SLOTS 32u
 +#define ANG_BT_CONTROL_MAX 2048u
 +#define ANG_BT_CTL_UUID 0x40105412u
++#define ANG_BT_CTL_SET_CHANNEL_SPEC 0x800c5414u
 +#define ANG_BT_CTL_TIOCGETA 0x40487413u
 +#define ANG_BT_CTL_TIOCSETA 0x80487414u
 +#define ANG_BT_CTL_TIOCSETAW 0x80487415u
@@ -80,6 +81,7 @@ index 0000000..372456f
 +
 +struct ang_bt_packet {
 +	uint16_t length;
++	uint16_t offset;
 +	uint8_t bytes[ANG_BT_PACKET_MAX];
 +};
 +
@@ -96,13 +98,19 @@ index 0000000..372456f
 +static bool g_bt_client_connected;
 +static uint32_t g_bt_client_unit;
 +static bool g_bt_channel_open;
++static bool g_bt_channel_spec_set;
 +static bool g_bt_tx_waiting;
++static uint32_t g_bt_channel_notifiers;
 +static uint8_t g_bt_worker_event;
 +static uint32_t g_bt_hci_tx_logs, g_bt_hci_rx_logs;
++static uint32_t g_bt_rx_queue_drops;
 +static uint8_t g_bt_last_vsc_sub;
 +static uint32_t g_bt_quirk_logs;
 +static uint8_t g_bt_control_pending[ANG_BT_PACKET_MAX];
 +static size_t g_bt_control_pending_length;
++/* Skywalk carries an H4 byte stream; slot boundaries do not imply packet boundaries. */
++static uint8_t g_bt_channel_pending[ANG_BT_PACKET_MAX];
++static size_t g_bt_channel_pending_length;
 +static struct ang_bt_user_termios g_bt_bluetool_termios = {
 +	.c_cflag = CS8 | CREAD | CLOCAL,
 +	.c_ispeed = 3000000,
@@ -181,6 +189,25 @@ index 0000000..372456f
 +ang_bt_worker_wake(void)
 +{
 +	wakeup((event_t)&g_bt_worker_event);
++}
++
++/* Keep ring pointers alive across notify without holding the Bluetooth lock
++ * through a callback that may enter a channel sync routine. */
++static void
++ang_bt_channel_notify(kern_channel_ring_t ring)
++{
++	if (ring == NULL) return;
++	lck_mtx_lock(&g_bluetooth_lock);
++	if (ring != g_bt_tx_ring && ring != g_bt_rx_ring) {
++		lck_mtx_unlock(&g_bluetooth_lock);
++		return;
++	}
++	++g_bt_channel_notifiers;
++	lck_mtx_unlock(&g_bluetooth_lock);
++	(void)kern_channel_notify(ring, 0);
++	lck_mtx_lock(&g_bluetooth_lock);
++	if (--g_bt_channel_notifiers == 0u) wakeup((event_t)&g_bt_channel_notifiers);
++	lck_mtx_unlock(&g_bluetooth_lock);
 +}
 +static const struct cdevsw g_bt_node_cdevsw = {
 +	.d_open = ang_bt_node_open, .d_close = ang_bt_node_close,
@@ -474,16 +501,30 @@ index 0000000..372456f
 +static void
 +ang_bt_queue_rx(const uint8_t *packet, size_t length)
 +{
++	kern_channel_ring_t ring = NULL;
++	bool dropped = false;
++	uint32_t drop_count = 0;
 +	if (length == 0u || length > ANG_BT_PACKET_MAX) return;
 +	lck_mtx_lock(&g_bluetooth_lock);
 +	if (g_bt_channel_open && g_bt_rx_count < ANG_BT_QUEUE_SLOTS) {
 +		uint32_t tail = (g_bt_rx_head + g_bt_rx_count) % ANG_BT_QUEUE_SLOTS;
 +		g_bt_rxq[tail].length = (uint16_t)length;
++		g_bt_rxq[tail].offset = 0;
 +		memcpy(g_bt_rxq[tail].bytes, packet, length);
 +		++g_bt_rx_count;
-+		if (g_bt_rx_ring != NULL) (void)kern_channel_notify(g_bt_rx_ring, 0);
++		ring = g_bt_rx_ring;
++	} else if (g_bt_channel_open) {
++		dropped = true;
++		drop_count = ++g_bt_rx_queue_drops;
 +	}
 +	lck_mtx_unlock(&g_bluetooth_lock);
++	if (dropped && (drop_count <= 8u ||
++	    (drop_count & (drop_count - 1u)) == 0u)) {
++		printf("ANGELICAN BT: Skywalk RX queue full; dropped HCI packet (%u total)\n",
++		    drop_count);
++	}
++	/* Notification may enter the channel sync path, which takes this lock. */
++	if (ring != NULL) ang_bt_channel_notify(ring);
 +	ang_bt_worker_wake();
 +}
 +
@@ -520,6 +561,7 @@ index 0000000..372456f
 +		return EBUSY;
 +	}
 +	g_bt_rx_head = g_bt_rx_count = g_bt_tx_head = g_bt_tx_count = 0;
++	g_bt_channel_pending_length = 0;
 +	g_bt_channel_open = true;
 +	g_bt_tx_waiting = false;
 +	lck_mtx_unlock(&g_bluetooth_lock);
@@ -532,9 +574,14 @@ index 0000000..372456f
 +	__unused kern_channel_t channel)
 +{
 +	lck_mtx_lock(&g_bluetooth_lock);
++	while (g_bt_channel_notifiers != 0u) {
++		(void)msleep((event_t)&g_bt_channel_notifiers, &g_bluetooth_lock,
++		    PWAIT, "angbt_nfy", NULL);
++	}
 +	g_bt_channel_open = false;
 +	g_bt_tx_waiting = false;
 +	g_bt_rx_head = g_bt_rx_count = g_bt_tx_head = g_bt_tx_count = 0;
++	g_bt_channel_pending_length = 0;
 +	g_bt_tx_pool = NULL;
 +	g_bt_rx_pool = NULL;
 +	lck_mtx_unlock(&g_bluetooth_lock);
@@ -545,6 +592,14 @@ index 0000000..372456f
 +ang_bt_pipe_pre_disconnect(__unused kern_nexus_provider_t provider,
 +	__unused kern_nexus_t nexus, __unused kern_channel_t channel)
 +{
++	lck_mtx_lock(&g_bluetooth_lock);
++	g_bt_channel_open = false;
++	g_bt_tx_waiting = false;
++	while (g_bt_channel_notifiers != 0u) {
++		(void)msleep((event_t)&g_bt_channel_notifiers, &g_bluetooth_lock,
++		    PWAIT, "angbt_nfy", NULL);
++	}
++	lck_mtx_unlock(&g_bluetooth_lock);
 +}
 +
 +static errno_t
@@ -570,6 +625,10 @@ index 0000000..372456f
 +	__unused kern_channel_ring_t ring)
 +{
 +	lck_mtx_lock(&g_bluetooth_lock);
++	while (g_bt_channel_notifiers != 0u) {
++		(void)msleep((event_t)&g_bt_channel_notifiers, &g_bluetooth_lock,
++		    PWAIT, "angbt_rnf", NULL);
++	}
 +	if (g_bt_tx_ring == ring) g_bt_tx_ring = NULL;
 +	if (g_bt_rx_ring == ring) g_bt_rx_ring = NULL;
 +	lck_mtx_unlock(&g_bluetooth_lock);
@@ -592,6 +651,67 @@ index 0000000..372456f
 +{
 +}
 +
++/* Caller holds g_bluetooth_lock. Append one Skywalk slot to the H4 stream and
++ * enqueue each complete frame. Incomplete trailing bytes stay buffered. */
++static errno_t
++ang_bt_channel_stream_append_locked(const uint8_t *bytes, size_t length)
++{
++	size_t consumed = 0;
++	errno_t error = 0;
++
++	if (length > sizeof(g_bt_channel_pending) - g_bt_channel_pending_length) {
++		return EMSGSIZE;
++	}
++	if (length != 0u) {
++		memcpy(g_bt_channel_pending + g_bt_channel_pending_length, bytes, length);
++	}
++	g_bt_channel_pending_length += length;
++	while (consumed < g_bt_channel_pending_length) {
++		uint8_t type = g_bt_channel_pending[consumed];
++		if (type != 0x01u && type != 0x02u && type != 0x03u && type != 0x05u) {
++			error = EPROTO;
++			g_bt_channel_pending_length = 0;
++			break;
++		}
++		if ((type == 0x01u && g_bt_channel_pending_length - consumed < 4u) ||
++		    ((type == 0x02u || type == 0x05u) && g_bt_channel_pending_length - consumed < 5u) ||
++		    (type == 0x03u && g_bt_channel_pending_length - consumed < 4u)) break;
++		unsigned frame = ang_bt_h4_length(g_bt_channel_pending + consumed,
++		    g_bt_channel_pending_length - consumed);
++		if (frame == 0u) break;
++		if (frame > ANG_BT_PACKET_MAX) {
++			error = EMSGSIZE;
++			g_bt_channel_pending_length = 0;
++			break;
++		}
++		if (frame > g_bt_channel_pending_length - consumed) break;
++		if (g_bt_tx_count == ANG_BT_QUEUE_SLOTS) {
++			error = ENOBUFS;
++			break;
++		}
++		uint32_t tail = (g_bt_tx_head + g_bt_tx_count) % ANG_BT_QUEUE_SLOTS;
++		g_bt_txq[tail].length = (uint16_t)frame;
++		g_bt_txq[tail].offset = 0;
++		memcpy(g_bt_txq[tail].bytes, g_bt_channel_pending + consumed, frame);
++		++g_bt_tx_count;
++		consumed += frame;
++	}
++	if (consumed != 0u) {
++		g_bt_channel_pending_length -= consumed;
++		memmove(g_bt_channel_pending, g_bt_channel_pending + consumed,
++		    g_bt_channel_pending_length);
++	}
++	return error;
++}
++
++static void
++ang_bt_channel_stream_drain(void)
++{
++	lck_mtx_lock(&g_bluetooth_lock);
++	(void)ang_bt_channel_stream_append_locked(NULL, 0);
++	lck_mtx_unlock(&g_bluetooth_lock);
++}
++
 +static errno_t
 +ang_bt_pipe_sync_tx(__unused kern_nexus_provider_t provider, __unused kern_nexus_t nexus,
 +	kern_channel_ring_t ring, __unused uint32_t flags)
@@ -610,20 +730,19 @@ index 0000000..372456f
 +			uint32_t offset = buflet != NULL ? kern_buflet_get_data_offset(buflet) : 0;
 +			if (base == NULL || length == 0u || length > ANG_BT_PACKET_MAX ||
 +			    offset > kern_buflet_get_data_limit(buflet) ||
-+			    length > kern_buflet_get_data_limit(buflet) - offset) break;
-+			if (ang_bt_h4_length(base + offset, length) != length ||
-+			    (base[offset] != 0x01u && base[offset] != 0x02u &&
-+			    base[offset] != 0x03u && base[offset] != 0x05u)) {
-+				if (kern_channel_slot_detach_packet(ring, slot, packet) != 0)
-+					break;
-+				kern_pbufpool_free(ring->ckr_pp, packet);
-+				last = slot;
-+				slot = kern_channel_get_next_slot(ring, slot, NULL);
-+				continue;
++			    length > kern_buflet_get_data_limit(buflet) - offset) {
++				break;
 +			}
 +			lck_mtx_lock(&g_bluetooth_lock);
-+			if (g_bt_tx_count == ANG_BT_QUEUE_SLOTS) {
++			/* First move any buffered complete frames into the host queue so
++			 * pending capacity is reclaimed before deciding to leave this slot. */
++			(void)ang_bt_channel_stream_append_locked(NULL, 0);
++			bool queue_full = g_bt_tx_count == ANG_BT_QUEUE_SLOTS;
++			bool pending_full = length > sizeof(g_bt_channel_pending) -
++			    g_bt_channel_pending_length;
++			if (queue_full && g_bt_tx_count == ANG_BT_QUEUE_SLOTS)
 +				g_bt_tx_waiting = true;
++			if (queue_full || pending_full) {
 +				lck_mtx_unlock(&g_bluetooth_lock);
 +				break;
 +			}
@@ -631,14 +750,28 @@ index 0000000..372456f
 +				lck_mtx_unlock(&g_bluetooth_lock);
 +				break;
 +			}
-+			uint32_t tail = (g_bt_tx_head + g_bt_tx_count) % ANG_BT_QUEUE_SLOTS;
-+			g_bt_txq[tail].length = (uint16_t)length;
-+			memcpy(g_bt_txq[tail].bytes,
-+			    base + offset, length);
-+			++g_bt_tx_count;
-+			queued = true;
++			errno_t stream_error = ang_bt_channel_stream_append_locked(base + offset, length);
++			if (stream_error == EMSGSIZE) panic("angelican BT pending overflow");
++			last = slot;
 +			lck_mtx_unlock(&g_bluetooth_lock);
++			if (stream_error == ENOBUFS) {
++				/* Keep accepted bytes; subsequent sync can continue after worker drains. */
++				lck_mtx_lock(&g_bluetooth_lock);
++				g_bt_tx_waiting = true;
++				lck_mtx_unlock(&g_bluetooth_lock);
++			}
++			queued = queued || stream_error == 0;
++			if (stream_error != 0 && stream_error != ENOBUFS)
++				printf("ANGELICAN BT: rejected H4 stream slot (%d)\n", stream_error);
 +			kern_pbufpool_free(ring->ckr_pp, packet);
++			if (stream_error == ENOBUFS) {
++				/* Input bytes remain in g_bt_channel_pending; wake the worker so
++				 * it drains queue space before asking Skywalk to retry this slot. */
++				ang_bt_worker_wake();
++				break;
++			}
++			slot = kern_channel_get_next_slot(ring, slot, NULL);
++			continue;
 +		}
 +		last = slot;
 +		slot = kern_channel_get_next_slot(ring, slot, NULL);
@@ -667,26 +800,35 @@ index 0000000..372456f
 +		if (kern_pbufpool_alloc_nosleep(g_bt_rx_pool, 1, &packet) != 0 || packet == 0) break;
 +		buflet = kern_packet_get_next_buflet(packet, NULL);
 +		base = buflet != NULL ? kern_buflet_get_data_address(buflet) : NULL;
-+		if (base == NULL || kern_buflet_get_data_limit(buflet) < queued->length) {
++		if (base == NULL) {
 +			kern_pbufpool_free(g_bt_rx_pool, packet);
 +			break;
 +		}
-+		memcpy(base, queued->bytes, queued->length);
++		uint32_t capacity = kern_buflet_get_data_limit(buflet);
++		uint32_t remaining = queued->length - queued->offset;
++		uint32_t amount = remaining < capacity ? remaining : capacity;
++		if (amount == 0u) {
++			kern_pbufpool_free(g_bt_rx_pool, packet);
++			break;
++		}
++		memcpy(base, queued->bytes + queued->offset, amount);
 +		(void)kern_buflet_set_data_offset(buflet, 0);
-+		(void)kern_buflet_set_data_length(buflet, queued->length);
-+		if (kern_packet_finalize(packet) != 0 ||
++		if (kern_buflet_set_data_length(buflet, amount) != 0 ||
++		    kern_packet_finalize(packet) != 0 ||
 +		    kern_channel_slot_attach_packet(ring, slot, packet) != 0) {
 +			kern_pbufpool_free(g_bt_rx_pool, packet);
 +			break;
 +		}
-+		g_bt_rx_head = (g_bt_rx_head + 1u) % ANG_BT_QUEUE_SLOTS;
-+		--g_bt_rx_count;
++		queued->offset += amount;
++		if (queued->offset == queued->length) {
++			g_bt_rx_head = (g_bt_rx_head + 1u) % ANG_BT_QUEUE_SLOTS;
++			--g_bt_rx_count;
++		}
 +		last = slot;
 +		slot = kern_channel_get_next_slot(ring, slot, NULL);
 +	}
 +	lck_mtx_unlock(&g_bluetooth_lock);
 +	if (last != NULL) kern_channel_advance_slot(ring, last);
-+	if (last != NULL) (void)kern_channel_notify(ring, 0);
 +	return 0;
 +}
 +
@@ -734,7 +876,7 @@ index 0000000..372456f
 +	    (error = kern_nexus_attr_set(attributes, NEXUS_ATTR_TX_SLOTS, 64)) != 0 ||
 +	    (error = kern_nexus_attr_set(attributes, NEXUS_ATTR_RX_SLOTS, 64)) != 0 ||
 +	    (error = kern_nexus_attr_set(attributes, NEXUS_ATTR_SLOT_BUF_SIZE,
-+	    ANG_BT_PACKET_MAX)) != 0) goto failed;
++	    1024)) != 0) goto failed;
 +	error = kern_nexus_controller_register_provider(g_bt_nexus_controller,
 +	    g_bt_domain_uuid, (const uint8_t *)"com.apple.nexus.angelican_bluetooth",
 +	    &provider, sizeof(provider), attributes, &g_bt_provider_uuid);
@@ -776,6 +918,7 @@ index 0000000..372456f
 +	}
 +	g_bt_client_connected = true;
 +	g_bt_client_unit = address->sc_unit;
++	g_bt_channel_spec_set = false;
 +	g_bt_control_pending_length = 0;
 +	lck_mtx_unlock(&g_bluetooth_lock);
 +	proc_selfname(process, sizeof(process));
@@ -790,7 +933,12 @@ index 0000000..372456f
 +	lck_mtx_lock(&g_bluetooth_lock);
 +	if (g_bt_client_connected && unit == g_bt_client_unit) {
 +		g_bt_client_connected = false;
++		g_bt_channel_spec_set = false;
 +		g_bt_control_pending_length = 0;
++	if (!g_bt_channel_open) {
++			g_bt_channel_pending_length = 0;
++			g_bt_tx_head = g_bt_tx_count = 0;
++		}
 +	}
 +	lck_mtx_unlock(&g_bluetooth_lock);
 +	printf("ANGELICAN BT: H4BC control disconnected (unit %u)\n", unit);
@@ -815,13 +963,15 @@ index 0000000..372456f
 +		memcpy(input + input_length, mbuf_data(part), length);
 +		input_length += length;
 +	}
++	if (input_length == 0u) goto done;
 +	lck_mtx_lock(&g_bluetooth_lock);
 +	if (!g_bt_client_connected || unit != g_bt_client_unit) {
 +		error = ENOTCONN;
 +		goto unlock;
 +	}
 +	combined_length = g_bt_control_pending_length + input_length;
-+	memcpy(combined, g_bt_control_pending, g_bt_control_pending_length);
++	if (g_bt_control_pending_length != 0u)
++		memcpy(combined, g_bt_control_pending, g_bt_control_pending_length);
 +	memcpy(combined + g_bt_control_pending_length, input, input_length);
 +	while (offset < combined_length) {
 +		uint8_t type = combined[offset];
@@ -858,6 +1008,7 @@ index 0000000..372456f
 +		    combined_length - offset);
 +		uint32_t tail = (g_bt_tx_head + g_bt_tx_count) % ANG_BT_QUEUE_SLOTS;
 +		g_bt_txq[tail].length = (uint16_t)expected;
++		g_bt_txq[tail].offset = 0;
 +		memcpy(g_bt_txq[tail].bytes, combined + offset, expected);
 +		++g_bt_tx_count;
 +		offset += expected;
@@ -881,6 +1032,20 @@ index 0000000..372456f
 +	int option, void *data, size_t length)
 +{
 +	uint32_t opt = (uint32_t)option;
++	if (opt == ANG_BT_CTL_SET_CHANNEL_SPEC) {
++		uint32_t spec[3];
++		if (data == NULL || length != sizeof(spec)) return EINVAL;
++		memcpy(spec, data, sizeof(spec));
++		/* The option's slot counts describe usable slots; kpipe ring sizing
++		 * reserves one slot, so provide 64 kernel slots for 63 user slots. */
++		if (spec[0] != 1024u || spec[1] != 63u || spec[2] != 63u) return EINVAL;
++		lck_mtx_lock(&g_bluetooth_lock);
++		bool connected = g_bt_client_connected && unit == g_bt_client_unit;
++		bool channel_ready = !uuid_is_null(g_bt_instance_uuid);
++		if (connected && channel_ready) g_bt_channel_spec_set = true;
++		lck_mtx_unlock(&g_bluetooth_lock);
++		return !connected ? ENOTCONN : channel_ready ? 0 : ENXIO;
++	}
 +	lck_mtx_lock(&g_bluetooth_lock);
 +	bool connected = g_bt_client_connected && unit == g_bt_client_unit;
 +	lck_mtx_unlock(&g_bluetooth_lock);
@@ -907,6 +1072,11 @@ index 0000000..372456f
 +		return ENOTCONN;
 +	}
 +	if (opt == ANG_BT_CTL_UUID && data != NULL && *length >= sizeof(uuid_t)) {
++		if (!g_bt_channel_spec_set) {
++			*length = 0;
++			lck_mtx_unlock(&g_bluetooth_lock);
++			return EINVAL;
++		}
 +		memcpy(data, g_bt_instance_uuid, sizeof(uuid_t));
 +		*length = sizeof(uuid_t);
 +		lck_mtx_unlock(&g_bluetooth_lock);
@@ -1111,6 +1281,9 @@ index 0000000..372456f
 +	(void)result;
 +	for (;;) {
 +		size_t received = 0;
++		kern_channel_ring_t tx_ring = NULL;
++		kern_channel_ring_t rx_ring = NULL;
++		uint64_t deadline;
 +
 +		lck_mtx_lock(&g_bluetooth_lock);
 +		if (!pending_tx && g_bt_tx_count != 0u) {
@@ -1118,10 +1291,28 @@ index 0000000..372456f
 +			g_bt_tx_head = (g_bt_tx_head + 1u) % ANG_BT_QUEUE_SLOTS;
 +			--g_bt_tx_count;
 +			pending_tx = true;
-+			if (g_bt_tx_waiting && g_bt_tx_ring != NULL) {
-+				g_bt_tx_waiting = false;
-+				(void)kern_channel_notify(g_bt_tx_ring, 0);
-+			}
++		}
++		if (g_bt_tx_waiting && g_bt_tx_ring != NULL) {
++			tx_ring = g_bt_tx_ring;
++			g_bt_tx_waiting = false;
++		}
++		if (g_bt_channel_open && g_bt_rx_count != 0u) {
++			rx_ring = g_bt_rx_ring;
++		}
++		lck_mtx_unlock(&g_bluetooth_lock);
++		if (tx_ring != NULL) ang_bt_channel_notify(tx_ring);
++		/* A previous RX sync may have left queued data when packet allocation
++		 * temporarily failed. Retry the notification even without new UART data. */
++		if (rx_ring != NULL) ang_bt_channel_notify(rx_ring);
++		/* A previous sync may have retained complete frames after the bounded
++		 * host queue filled. Drain those as soon as one queue entry is freed. */
++		ang_bt_channel_stream_drain();
++		lck_mtx_lock(&g_bluetooth_lock);
++		if (g_bt_tx_count == ANG_BT_QUEUE_SLOTS &&
++		    g_bt_channel_pending_length != 0u) {
++			g_bt_tx_waiting = true;
++		} else if (g_bt_tx_waiting && g_bt_tx_count < ANG_BT_QUEUE_SLOTS) {
++			g_bt_tx_waiting = false;
 +		}
 +		lck_mtx_unlock(&g_bluetooth_lock);
 +		if (pending_tx && ang_bt_h4_length(outgoing.bytes, outgoing.length) == outgoing.length) {
@@ -1167,10 +1358,11 @@ index 0000000..372456f
 +		 * producer wakeups above interrupt this short wait when a command is
 +		 * queued; the deadline keeps the BTIF receive path self-healing when a
 +		 * wakeup races with assert_wait(). */
-+		uint64_t deadline;
 +		clock_interval_to_deadline(5u, NSEC_PER_MSEC, &deadline);
++		lck_mtx_lock(&g_bluetooth_lock);
 +		(void)assert_wait_deadline((event_t)&g_bt_worker_event,
 +		    THREAD_UNINT, deadline);
++		lck_mtx_unlock(&g_bluetooth_lock);
 +		thread_block(THREAD_CONTINUE_NULL);
 +	}
 +}
