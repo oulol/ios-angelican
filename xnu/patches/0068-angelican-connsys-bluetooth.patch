@@ -14,10 +14,10 @@ index 1a35e10..3a5caa6 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/angelican_bluetooth.c b/bsd/dev/angelican_bluetooth.c
 new file mode 100644
-index 0000000..b5fac20
+index 0000000..42bc9c4
 --- /dev/null
 +++ b/bsd/dev/angelican_bluetooth.c
-@@ -0,0 +1,1544 @@
+@@ -0,0 +1,1661 @@
 +/*
 + * Angelican MT6765 Bluetooth controller transport and WMT bring-up.
 + * The Bluetooth registry service is created at runtime from the controller
@@ -51,6 +51,7 @@ index 0000000..b5fac20
 +#include "connsys/angelican_connsys.h"
 +
 +static bool g_bluetooth_started;
++static bool g_bluetooth_starting;
 +extern bool angelican_bluetooth_publish(const uint8_t *address);
 +static uint8_t g_bt_address[6];
 +static bool g_bt_have_address;
@@ -61,13 +62,13 @@ index 0000000..b5fac20
 +#define ANG_BT_PACKET_MAX 2048u
 +#define ANG_BT_QUEUE_SLOTS 32u
 +#define ANG_BT_CONTROL_MAX 2048u
-+#define ANG_BT_CONTROL_PENDING_MAX (ANG_BT_CONTROL_MAX * 2u)
++#define ANG_BT_CONTROL_PENDING_MAX (ANG_BT_CONTROL_MAX * 4u)
 +#define ANG_BT_CTL_UUID 0x40105412u
 +#define ANG_BT_CTL_SET_CHANNEL_SPEC 0x800c5414u
-+#define ANG_BT_CTL_TIOCGETA 0x40487413u
-+#define ANG_BT_CTL_TIOCSETA 0x80487414u
-+#define ANG_BT_CTL_TIOCSETAW 0x80487415u
-+#define ANG_BT_CTL_TIOCSETAF 0x80487416u
++#define ANG_BT_CTL_TIOCGETA ((uint32_t)TIOCGETA_64)
++#define ANG_BT_CTL_TIOCSETA ((uint32_t)TIOCSETA_64)
++#define ANG_BT_CTL_TIOCSETAW ((uint32_t)TIOCSETAW_64)
++#define ANG_BT_CTL_TIOCSETAF ((uint32_t)TIOCSETAF_64)
 +#define ANG_BT_BLUETOOL_COMMAND_MAX (4u + 255u)
 +
 +/* arm64 userland's termios layout used by the kernel-control socket ABI. */
@@ -98,6 +99,7 @@ index 0000000..b5fac20
 +static kern_ctl_ref g_bt_bluetool_control;
 +static bool g_bt_client_connected;
 +static uint32_t g_bt_client_unit;
++static uint64_t g_bt_transport_generation;
 +static bool g_bt_channel_open;
 +static bool g_bt_channel_spec_set;
 +static bool g_bt_tx_waiting;
@@ -120,6 +122,8 @@ index 0000000..b5fac20
 +};
 +static uint8_t g_bt_bluetool_command[ANG_BT_BLUETOOL_COMMAND_MAX];
 +static size_t g_bt_bluetool_command_length;
++static uint32_t g_bt_bluetool_unit;
++static bool g_bt_bluetool_connected;
 +static uint32_t g_bt_bluetool_said;
 +static struct ang_bt_user_termios g_bt_termios = {
 +	.c_cflag = CS8 | CREAD | CLOCAL,
@@ -285,10 +289,9 @@ index 0000000..b5fac20
 +			    opcode, receive_error);
 +			return ETIMEDOUT;
 +		}
-+		/* The in-tree MT6765 BTIF test observes vendor event packets tagged
-+		 * 0x02; accept those for bootstrap while also allowing standard H4. */
-+		if (event_length < 3u ||
-+		    (event[0] != 0x04u && event[0] != 0x02u) ||
++		/* Bootstrap accepts standard H4 command-complete and command-status
++		 * events only; ACL packets must not be interpreted as HCI events. */
++		if (event_length < 3u || event[0] != 0x04u ||
 +		    (size_t)event[2] + 3u != event_length) {
 +			continue;
 +		}
@@ -566,6 +569,7 @@ index 0000000..b5fac20
 +	g_bt_channel_pending_length = 0;
 +	g_bt_rx_retry_pending = false;
 +	g_bt_channel_open = true;
++	++g_bt_transport_generation;
 +	g_bt_tx_waiting = false;
 +	lck_mtx_unlock(&g_bluetooth_lock);
 +	printf("ANGELICAN BT: H4BC Skywalk channel connected\n");
@@ -597,6 +601,7 @@ index 0000000..b5fac20
 +{
 +	lck_mtx_lock(&g_bluetooth_lock);
 +	g_bt_channel_open = false;
++	++g_bt_transport_generation;
 +	g_bt_tx_waiting = false;
 +	while (g_bt_channel_notifiers != 0u) {
 +		(void)msleep((event_t)&g_bt_channel_notifiers, &g_bluetooth_lock,
@@ -734,39 +739,59 @@ index 0000000..b5fac20
 +			if (base == NULL || length == 0u || length > ANG_BT_PACKET_MAX ||
 +			    offset > kern_buflet_get_data_limit(buflet) ||
 +			    length > kern_buflet_get_data_limit(buflet) - offset) {
++				/* The slot still owns the packet. Detach it before advancing so
++				 * malformed user input cannot poison the ring. */
++				if (kern_channel_slot_detach_packet(ring, slot, packet) != 0)
++					break;
++				kern_pbufpool_free(ring->ckr_pp, packet);
++				last = slot;
++				lck_mtx_lock(&g_bluetooth_lock);
++				g_bt_tx_waiting = true;
++				lck_mtx_unlock(&g_bluetooth_lock);
 +				break;
 +			}
 +			lck_mtx_lock(&g_bluetooth_lock);
 +			/* First move any buffered complete frames into the host queue so
 +			 * pending capacity is reclaimed before deciding to leave this slot. */
 +			(void)ang_bt_channel_stream_append_locked(NULL, 0);
++			uint32_t queued_before = g_bt_tx_count;
 +			bool queue_full = g_bt_tx_count == ANG_BT_QUEUE_SLOTS;
 +			bool pending_full = length > sizeof(g_bt_channel_pending) -
 +			    g_bt_channel_pending_length;
 +			if (queue_full || pending_full)
 +				g_bt_tx_waiting = true;
 +			if (queue_full || pending_full) {
++				/* Retain the attached packet for the next sync. */
 +				lck_mtx_unlock(&g_bluetooth_lock);
++				ang_bt_worker_wake();
 +				break;
 +			}
 +			if (kern_channel_slot_detach_packet(ring, slot, packet) != 0) {
++				/* Ownership did not change; leave this slot in place. */
 +				lck_mtx_unlock(&g_bluetooth_lock);
 +				break;
 +			}
 +			errno_t stream_error = ang_bt_channel_stream_append_locked(base + offset, length);
 +			if (stream_error == EMSGSIZE) {
 +				/* Keep the slot attached; caller can retry after queued data drains. */
-+				(void)kern_channel_slot_attach_packet(ring, slot, packet);
++				if (kern_channel_slot_attach_packet(ring, slot, packet) != 0) {
++					kern_pbufpool_free(ring->ckr_pp, packet);
++					last = slot;
++				}
 +				lck_mtx_unlock(&g_bluetooth_lock);
++				ang_bt_worker_wake();
 +				break;
 +			}
 +			last = slot;
++			queued = queued || g_bt_tx_count != queued_before;
 +			lck_mtx_unlock(&g_bluetooth_lock);
-+			queued = queued || stream_error == 0;
 +			if (stream_error != 0 && stream_error != ENOBUFS)
 +				printf("ANGELICAN BT: rejected H4 stream slot (%d)\n", stream_error);
 +			kern_pbufpool_free(ring->ckr_pp, packet);
 +			if (stream_error == ENOBUFS) {
++				lck_mtx_lock(&g_bluetooth_lock);
++				g_bt_tx_waiting = true;
++				lck_mtx_unlock(&g_bluetooth_lock);
 +				ang_bt_worker_wake();
 +				break;
 +			}
@@ -789,22 +814,25 @@ index 0000000..b5fac20
 +{
 +	kern_channel_slot_t slot;
 +	kern_channel_slot_t last = NULL;
++	kern_pbufpool_t rx_pool = ring->ckr_pp;
++	if (rx_pool == NULL)
++		return ENXIO;
 +	(void)kern_channel_reclaim(ring);
 +	slot = kern_channel_get_next_slot(ring, NULL, NULL);
 +	lck_mtx_lock(&g_bluetooth_lock);
-+	while (slot != NULL && g_bt_rx_count != 0u && g_bt_rx_pool != NULL) {
++	while (slot != NULL && g_bt_rx_count != 0u) {
 +		kern_packet_t packet = 0;
 +		kern_buflet_t buflet;
 +		uint8_t *base;
 +		struct ang_bt_packet *queued = &g_bt_rxq[g_bt_rx_head];
-+		if (kern_pbufpool_alloc_nosleep(g_bt_rx_pool, 1, &packet) != 0 || packet == 0) {
++		if (kern_pbufpool_alloc_nosleep(rx_pool, 1, &packet) != 0 || packet == 0) {
 +			g_bt_rx_retry_pending = true;
 +			break;
 +		}
 +		buflet = kern_packet_get_next_buflet(packet, NULL);
 +		base = buflet != NULL ? kern_buflet_get_data_address(buflet) : NULL;
 +		if (base == NULL) {
-+			kern_pbufpool_free(g_bt_rx_pool, packet);
++			kern_pbufpool_free(rx_pool, packet);
 +			g_bt_rx_retry_pending = true;
 +			break;
 +		}
@@ -812,7 +840,7 @@ index 0000000..b5fac20
 +		uint32_t remaining = queued->length - queued->offset;
 +		uint32_t amount = remaining < capacity ? remaining : capacity;
 +		if (amount == 0u) {
-+			kern_pbufpool_free(g_bt_rx_pool, packet);
++			kern_pbufpool_free(rx_pool, packet);
 +			g_bt_rx_retry_pending = true;
 +			break;
 +		}
@@ -821,7 +849,7 @@ index 0000000..b5fac20
 +		if (kern_buflet_set_data_length(buflet, amount) != 0 ||
 +		    kern_packet_finalize(packet) != 0 ||
 +		    kern_channel_slot_attach_packet(ring, slot, packet) != 0) {
-+			kern_pbufpool_free(g_bt_rx_pool, packet);
++			kern_pbufpool_free(rx_pool, packet);
 +			g_bt_rx_retry_pending = true;
 +			break;
 +		}
@@ -834,8 +862,14 @@ index 0000000..b5fac20
 +		last = slot;
 +		slot = kern_channel_get_next_slot(ring, slot, NULL);
 +	}
++	if (g_bt_rx_count != 0u)
++		g_bt_rx_retry_pending = true;
++	bool retry = g_bt_rx_retry_pending;
 +	lck_mtx_unlock(&g_bluetooth_lock);
 +	if (last != NULL) kern_channel_advance_slot(ring, last);
++	(void)kern_channel_reclaim(ring);
++	if (retry)
++		ang_bt_worker_wake();
 +	return 0;
 +}
 +
@@ -924,6 +958,7 @@ index 0000000..b5fac20
 +		return EBUSY;
 +	}
 +	g_bt_client_connected = true;
++	++g_bt_transport_generation;
 +	g_bt_client_unit = address->sc_unit;
 +	g_bt_channel_spec_set = false;
 +	g_bt_control_pending_length = 0;
@@ -940,6 +975,7 @@ index 0000000..b5fac20
 +	lck_mtx_lock(&g_bluetooth_lock);
 +	if (g_bt_client_connected && unit == g_bt_client_unit) {
 +		g_bt_client_connected = false;
++		++g_bt_transport_generation;
 +		g_bt_channel_spec_set = false;
 +		g_bt_control_pending_length = 0;
 +		g_bt_channel_pending_length = 0;
@@ -1046,13 +1082,41 @@ index 0000000..b5fac20
 +		goto unlock;
 +	}
 +	if (packet_count > ANG_BT_QUEUE_SLOTS - g_bt_tx_count) {
-+		/* ctl_send consumes the mbuf even on error; retain the complete stream
-+		 * so the next send or worker retry cannot lose host bytes. */
-+		if (combined_length <= sizeof(g_bt_control_pending)) {
-+			memcpy(g_bt_control_pending, combined, combined_length);
-+			g_bt_control_pending_length = combined_length;
++		/* Fill the available queue entries and retain the unconsumed suffix.
++		 * This preserves both complete frames and a valid partial frame when
++		 * one send crosses the queue boundary. */
++		unsigned available = ANG_BT_QUEUE_SLOTS - g_bt_tx_count;
++		unsigned queued_now = available < packet_count ? available : packet_count;
++		size_t retained_offset = 0;
++		for (unsigned i = 0; i < queued_now; ++i) {
++			unsigned expected = ang_bt_h4_length(combined + retained_offset,
++			    combined_length - retained_offset);
++			retained_offset += expected;
 +		}
-+		error = ENOBUFS;
++		if (combined_length - retained_offset > sizeof(g_bt_control_pending)) {
++			error = EMSGSIZE;
++			goto unlock;
++		}
++		offset = 0;
++		for (unsigned i = 0; i < queued_now; ++i) {
++			unsigned expected = ang_bt_h4_length(combined + offset,
++			    combined_length - offset);
++			uint32_t tail = (g_bt_tx_head + g_bt_tx_count) % ANG_BT_QUEUE_SLOTS;
++			g_bt_txq[tail].length = (uint16_t)expected;
++			g_bt_txq[tail].offset = 0;
++			memcpy(g_bt_txq[tail].bytes, combined + offset, expected);
++			++g_bt_tx_count;
++			offset += expected;
++		}
++		g_bt_control_pending_length = combined_length - offset;
++		if (g_bt_control_pending_length != 0u)
++			memcpy(g_bt_control_pending, combined + offset,
++			    g_bt_control_pending_length);
++		/* ctl_send consumes the mbuf even when returning an error. Since the
++		 * suffix is now retained internally, report acceptance to avoid callers
++		 * retrying and duplicating the already-queued prefix. */
++		error = 0;
++		queued = queued_now != 0u;
 +		goto unlock;
 +	}
 +	offset = 0;
@@ -1218,6 +1282,12 @@ index 0000000..b5fac20
 +{
 +	if (address == NULL) return EINVAL;
 +	lck_mtx_lock(&g_bluetooth_lock);
++	if (g_bt_bluetool_connected) {
++		lck_mtx_unlock(&g_bluetooth_lock);
++		return EBUSY;
++	}
++	g_bt_bluetool_connected = true;
++	g_bt_bluetool_unit = address->sc_unit;
 +	g_bt_bluetool_command_length = 0;
 +	g_bt_bluetool_said = 0;
 +	lck_mtx_unlock(&g_bluetooth_lock);
@@ -1231,7 +1301,10 @@ index 0000000..b5fac20
 +	__unused void *context)
 +{
 +	lck_mtx_lock(&g_bluetooth_lock);
-+	g_bt_bluetool_command_length = 0;
++	if (g_bt_bluetool_connected && unit == g_bt_bluetool_unit) {
++		g_bt_bluetool_connected = false;
++		g_bt_bluetool_command_length = 0;
++	}
 +	lck_mtx_unlock(&g_bluetooth_lock);
 +	printf("ANGELICAN BT: BlueTool control disconnected (unit %u)\n", unit);
 +	return 0;
@@ -1241,6 +1314,13 @@ index 0000000..b5fac20
 +ang_bt_bluetool_send(__unused kern_ctl_ref control, uint32_t unit,
 +	__unused void *context, mbuf_t mbuf, __unused int flags)
 +{
++	lck_mtx_lock(&g_bluetooth_lock);
++	bool connected = g_bt_bluetool_connected && unit == g_bt_bluetool_unit;
++	lck_mtx_unlock(&g_bluetooth_lock);
++	if (!connected) {
++		mbuf_freem(mbuf);
++		return ENOTCONN;
++	}
 +	for (mbuf_t part = mbuf; part != NULL; part = mbuf_next(part)) {
 +		const uint8_t *bytes = mbuf_data(part);
 +		size_t part_length = mbuf_len(part);
@@ -1282,9 +1362,13 @@ index 0000000..b5fac20
 +}
 +
 +static errno_t
-+ang_bt_bluetool_setopt(__unused kern_ctl_ref control, __unused uint32_t unit,
++ang_bt_bluetool_setopt(__unused kern_ctl_ref control, uint32_t unit,
 +	__unused void *context, int option, void *data, size_t length)
 +{
++	lck_mtx_lock(&g_bluetooth_lock);
++	bool connected = g_bt_bluetool_connected && unit == g_bt_bluetool_unit;
++	lck_mtx_unlock(&g_bluetooth_lock);
++	if (!connected) return ENOTCONN;
 +	uint32_t opt = (uint32_t)option;
 +	if (opt == ANG_BT_CTL_TIOCSETA || opt == ANG_BT_CTL_TIOCSETAW ||
 +	    opt == ANG_BT_CTL_TIOCSETAF) {
@@ -1298,9 +1382,16 @@ index 0000000..b5fac20
 +}
 +
 +static errno_t
-+ang_bt_bluetool_getopt(__unused kern_ctl_ref control, __unused uint32_t unit,
++ang_bt_bluetool_getopt(__unused kern_ctl_ref control, uint32_t unit,
 +	__unused void *context, int option, void *data, size_t *length)
 +{
++	lck_mtx_lock(&g_bluetooth_lock);
++	bool connected = g_bt_bluetool_connected && unit == g_bt_bluetool_unit;
++	lck_mtx_unlock(&g_bluetooth_lock);
++	if (!connected) {
++		*length = 0;
++		return ENOTCONN;
++	}
 +	uint32_t opt = (uint32_t)option;
 +	if (opt == ANG_BT_CTL_TIOCGETA) {
 +		if (data == NULL || *length < sizeof(g_bt_bluetool_termios)) {
@@ -1351,10 +1442,12 @@ index 0000000..b5fac20
 +		kern_channel_ring_t tx_ring = NULL;
 +		kern_channel_ring_t rx_ring = NULL;
 +		uint64_t deadline;
++		uint64_t outgoing_generation = 0;
 +
 +		lck_mtx_lock(&g_bluetooth_lock);
 +		if (!pending_tx && g_bt_tx_count != 0u) {
 +			outgoing = g_bt_txq[g_bt_tx_head];
++			outgoing_generation = g_bt_transport_generation;
 +			g_bt_tx_head = (g_bt_tx_head + 1u) % ANG_BT_QUEUE_SLOTS;
 +			--g_bt_tx_count;
 +			pending_tx = true;
@@ -1373,9 +1466,12 @@ index 0000000..b5fac20
 +		/* A previous RX sync may have left queued data when packet allocation
 +		 * temporarily failed. Retry the notification even without new UART data. */
 +		if (rx_ring != NULL) ang_bt_channel_notify(rx_ring);
-+		/* A previous sync may have retained complete frames after the bounded
-+		 * host queue filled. Drain those as soon as one queue entry is freed. */
++		/* Drain retained input after queue space becomes available. */
 +		ang_bt_channel_stream_drain();
++		lck_mtx_lock(&g_bluetooth_lock);
++		bool control_queued = ang_bt_control_pending_drain_locked();
++		lck_mtx_unlock(&g_bluetooth_lock);
++		if (control_queued) ang_bt_worker_wake();
 +		lck_mtx_lock(&g_bluetooth_lock);
 +		if (g_bt_tx_count == ANG_BT_QUEUE_SLOTS &&
 +		    g_bt_channel_pending_length != 0u) {
@@ -1384,6 +1480,14 @@ index 0000000..b5fac20
 +			g_bt_tx_waiting = false;
 +		}
 +		lck_mtx_unlock(&g_bluetooth_lock);
++		lck_mtx_lock(&g_bluetooth_lock);
++		bool outgoing_current = outgoing_generation == g_bt_transport_generation &&
++		    g_bt_client_connected;
++		lck_mtx_unlock(&g_bluetooth_lock);
++		if (pending_tx && !outgoing_current) {
++			pending_tx = false;
++			continue;
++		}
 +		if (pending_tx && ang_bt_h4_length(outgoing.bytes, outgoing.length) == outgoing.length) {
 +			uint16_t opcode = outgoing.length >= 4u && outgoing.bytes[0] == 0x01u ?
 +			    (uint16_t)outgoing.bytes[1] | ((uint16_t)outgoing.bytes[2] << 8) : 0u;
@@ -1401,7 +1505,14 @@ index 0000000..b5fac20
 +			    (opcode >> 10) == 0x3fu || opcode == 0x0c5bu))
 +				printf("ANGELICAN BT: HCI TX %#06x (%u bytes)\n", opcode,
 +				    outgoing.length);
-+			int send_error = angelican_wmt_hci_send(outgoing.bytes, outgoing.length);
++			int send_error;
++			lck_mtx_lock(&g_bluetooth_lock);
++			if (outgoing_generation != g_bt_transport_generation ||
++			    !g_bt_client_connected)
++				send_error = -5;
++			else
++				send_error = angelican_wmt_hci_send(outgoing.bytes, outgoing.length);
++			lck_mtx_unlock(&g_bluetooth_lock);
 +			if (send_error != -3) {
 +				pending_tx = false;
 +				if (send_error != 0) {
@@ -1500,10 +1611,6 @@ index 0000000..b5fac20
 +{
 +	int error;
 +
-+	if (g_bluetooth_started) {
-+		return 0;
-+	}
-+
 +	error = angelican_bluetooth_firmware_init();
 +	if (error != 0) {
 +		printf("ANGELICAN BT: WMT firmware init failed (%d)\n", error);
@@ -1556,7 +1663,17 @@ index 0000000..b5fac20
 +
 +	printf("ANGELICAN BT: initializer entered\n");
 +	lck_mtx_lock(&g_bluetooth_lock);
++	if (g_bluetooth_started || g_bluetooth_starting) {
++		lck_mtx_unlock(&g_bluetooth_lock);
++		return g_bluetooth_started ? 0 : EBUSY;
++	}
++	g_bluetooth_starting = true;
++	lck_mtx_unlock(&g_bluetooth_lock);
++
 +	error = ang_bluetooth_start_locked();
++	lck_mtx_lock(&g_bluetooth_lock);
++	g_bluetooth_started = error == 0;
++	g_bluetooth_starting = false;
 +	lck_mtx_unlock(&g_bluetooth_lock);
 +	return error;
 +}
@@ -1693,10 +1810,10 @@ index c5ef16e..94e3e90 100644
  }
 diff --git a/bsd/dev/connsys/angelican_connsys.c b/bsd/dev/connsys/angelican_connsys.c
 new file mode 100644
-index 0000000..889e14c
+index 0000000..ec1a0d8
 --- /dev/null
 +++ b/bsd/dev/connsys/angelican_connsys.c
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,595 @@
 +/*
 + * Angelican MT6765 CONNSYS power-up and shared MCU firmware staging.
 + * Bluetooth WMT patch loading is performed separately by angelican_bluetooth.c.
@@ -1750,6 +1867,7 @@ index 0000000..889e14c
 +#define PMIC_XO2_MODE_MASK (3u << 3)
 +
 +#define SPM_PWRON_EN    0x000u
++#define SPM_PWRON_KEY   0x0B160001u
 +#define SPM_PWR_CTRL    0x32Cu
 +#define SPM_CONN_ACK    0x180u
 +#define SPM_CONN_ACK_S  0x184u
@@ -1988,6 +2106,10 @@ index 0000000..889e14c
 +    uintptr_t pwr = SPM_BASE + SPM_PWR_CTRL;
 +    int error;
 +
++    /* Hold the CONNSYS MCU in reset before touching rails or pinmux. */
++    ang_write(RGU_BASE + RGU_CPU_SW_RST,
++        ang_read(RGU_BASE + RGU_CPU_SW_RST) | CPU_SW_RST_BIT | CPU_SW_RST_KEY);
++
 +    /* VCN18 and VCN33_BT, matching the MT6765 WMT power-up sequence. */
 +    if ((error = ang_pmic_write(VCN18_OP_EN, 1u)) != 0 ||
 +        (error = ang_pmic_update(VCN18_CON0, 1u, 1u)) != 0 ||
@@ -2050,8 +2172,7 @@ index 0000000..889e14c
 +
 +    ang_write(RGU_BASE + RGU_CPU_SW_RST,
 +        ang_read(RGU_BASE + RGU_CPU_SW_RST) | CPU_SW_RST_BIT | CPU_SW_RST_KEY);
-+    ang_write(SPM_BASE + SPM_PWRON_EN,
-+        (ang_read(SPM_BASE + SPM_PWRON_EN) & 0xFFFFu) | 0x0B160001u);
++    ang_write(SPM_BASE + SPM_PWRON_EN, SPM_PWRON_KEY);
 +    ang_write(pwr, ang_read(pwr) | PWR_ON);
 +    if ((error = ang_wait(SPM_BASE + SPM_CONN_ACK, 2u, 2u, 20000u)) != 0)
 +        return error;
@@ -2277,6 +2398,12 @@ index 0000000..889e14c
 +    return 0;
 +
 +failed:
++    if (g_mmio_mapped) {
++        ang_write(RGU_BASE + RGU_CPU_SW_RST,
++            ang_read(RGU_BASE + RGU_CPU_SW_RST) | CPU_SW_RST_BIT | CPU_SW_RST_KEY);
++        ang_write(CONN_HIF_ON + HIF_RREADY,
++            ang_read(CONN_HIF_ON + HIF_RREADY) & ~(1u << 1));
++    }
 +    printf("ANGELICAN CONNSYS: init failed at %s (%d)\n", stage, error);
 +    return error;
 +}
@@ -2306,10 +2433,10 @@ index 0000000..90e8a1d
 +#endif /* _BSD_DEV_CONNSYS_ANGELICAN_CONNSYS_H_ */
 diff --git a/bsd/dev/connsys/angelican_wmt.c b/bsd/dev/connsys/angelican_wmt.c
 new file mode 100644
-index 0000000..0707fa6
+index 0000000..356a71e
 --- /dev/null
 +++ b/bsd/dev/connsys/angelican_wmt.c
-@@ -0,0 +1,526 @@
+@@ -0,0 +1,640 @@
 +#if defined(ARM64_BOARD_CONFIG_ANGELICAN)
 +
 +#include <stdint.h>
@@ -2356,10 +2483,15 @@ index 0000000..0707fa6
 +static uint8_t stp_tx_ack = 7u;
 +static uint8_t stp_rx_seq;
 +static uint8_t stp_last_tx_seq;
++static uint8_t stp_pending_frame[STP_MAX_PAYLOAD + 6u];
++static size_t stp_pending_frame_length;
++static unsigned stp_retry_count;
++static uint64_t stp_retry_deadline;
 +static int stp_tx_pending;
 +static int stp_full_mode;
 +static int btif_tx(const uint8_t *p, size_t n);
 +static int btif_rx_byte(uint8_t *out, uint32_t timeout_ms);
++static void btif_init(void);
 +
 +static uint16_t stp_crc16(const uint8_t *data, size_t length)
 +{
@@ -2380,15 +2512,19 @@ index 0000000..0707fa6
 +
 +static int stp_ack_valid(const uint8_t h[4])
 +{
-+    return (h[0] & 0xC0u) == 0x80u && h[1] == 0u && h[2] == 0u &&
-+           h[3] == h[0];
++    /* An ACK has no payload or CRC; task bits in byte 1 are permitted. */
++    return stp_header_valid(h) && (h[1] & 0x0Fu) == 0u && h[2] == 0u;
 +}
 +
 +static int stp_read_header(uint8_t h[4], uint32_t timeout_ms)
 +{
 +    /* Full-mode parser resynchronizes bytewise after noise/bad headers. */
-+    for (size_t i = 0; i < 4u; ++i)
-+        if (btif_rx_byte(&h[i], i == 0u ? timeout_ms : 200u)) return -1;
++    for (size_t i = 0; i < 4u; ++i) {
++        if (btif_rx_byte(&h[i], i == 0u ? timeout_ms : 200u)) {
++            if (i != 0u) btif_init();
++            return -1;
++        }
++    }
 +
 +    for (;;) {
 +        size_t len = ((size_t)(h[1] & 0x0Fu) << 8) | h[2];
@@ -2403,7 +2539,10 @@ index 0000000..0707fa6
 +        h[0] = h[1];
 +        h[1] = h[2];
 +        h[2] = h[3];
-+        if (btif_rx_byte(&h[3], 200u)) return -1;
++        if (btif_rx_byte(&h[3], 200u)) {
++            btif_init();
++            return -1;
++        }
 +    }
 +}
 +
@@ -2412,9 +2551,23 @@ index 0000000..0707fa6
 +    uint8_t h[4], crc_bytes[2];
 +    uint16_t crc;
 +
-+    if (!payload || length == 0u || length > 0x0FFFu || task > 7u)
++    if (!payload || length == 0u || length > STP_MAX_PAYLOAD || task > 7u)
 +        return -1;
-+    if (stp_tx_pending) return -3;
++    if (stp_tx_pending) {
++        if (stp_pending_frame_length == 0u)
++            return -3;
++        uint64_t now = mach_absolute_time();
++        if (now < stp_retry_deadline)
++            return -3;
++        if (stp_retry_count >= 3u) {
++            stp_tx_pending = 0;
++            stp_pending_frame_length = 0;
++            return -4;
++        }
++        ++stp_retry_count;
++        clock_interval_to_deadline(100u, NSEC_PER_MSEC, &stp_retry_deadline);
++        return btif_tx(stp_pending_frame, stp_pending_frame_length) == 0 ? -3 : -2;
++    }
 +    stp_last_tx_seq = stp_tx_seq;
 +    h[0] = (uint8_t)(0x80u | (stp_tx_seq << 3) | stp_tx_ack);
 +    h[1] = (uint8_t)((task << 4) | ((length >> 8) & 0x0Fu));
@@ -2424,8 +2577,18 @@ index 0000000..0707fa6
 +    crc_bytes[0] = (uint8_t)crc;
 +    crc_bytes[1] = (uint8_t)(crc >> 8);
 +    if (btif_tx(h, sizeof(h)) || btif_tx(payload, length) ||
-+        btif_tx(crc_bytes, sizeof(crc_bytes)))
++        btif_tx(crc_bytes, sizeof(crc_bytes))) {
++        /* A partial frame cannot be replayed safely on the byte stream. */
++        stp_tx_pending = 0;
++        stp_full_mode = 0;
 +        return -2;
++    }
++    memcpy(stp_pending_frame, h, sizeof(h));
++    memcpy(stp_pending_frame + sizeof(h), payload, length);
++    memcpy(stp_pending_frame + sizeof(h) + length, crc_bytes, sizeof(crc_bytes));
++    stp_pending_frame_length = sizeof(h) + length + sizeof(crc_bytes);
++    stp_retry_count = 0;
++    clock_interval_to_deadline(100u, NSEC_PER_MSEC, &stp_retry_deadline);
 +    stp_tx_seq = (uint8_t)((stp_tx_seq + 1u) & 7u);
 +    stp_tx_pending = 1;
 +    return 0;
@@ -2479,10 +2642,10 @@ index 0000000..0707fa6
 +/* STP mandatory-mode frame: 80, type 4 | len_hi, len_lo, 00, payload, 00 00 */
 +static int wmt_tx(const uint8_t *cmd, size_t n)
 +{
++    if (!cmd || n == 0u || n > STP_MAX_PAYLOAD) return -1;
 +    if (stp_full_mode) return stp_full_tx(STP_TASK_WMT, cmd, n);
 +
 +    uint8_t h[4] = { 0x80, (uint8_t)(0x40 | ((n >> 8) & 0x0F)), (uint8_t)n, 0x00 };
-+    h[3] = (uint8_t)(h[0] + h[1] + h[2]);
 +    uint8_t crc[2] = { 0, 0 };
 +
 +    if (btif_tx(h, 4) || btif_tx(cmd, n) || btif_tx(crc, 2)) return -1;
@@ -2502,8 +2665,12 @@ index 0000000..0707fa6
 +    if (len == 0u) {
 +        /* Header-only frames are acknowledgements; they have no CRC. */
 +        if (!stp_ack_valid(h)) return -9;
-+        if (stp_tx_pending && (h[0] & 7u) == stp_last_tx_seq)
++        if (stp_tx_pending &&
++            (h[0] & 7u) == stp_last_tx_seq) {
 +            stp_tx_pending = 0;
++            stp_pending_frame_length = 0;
++            stp_retry_count = 0;
++        }
 +        *length = 0;
 +        *task = (uint8_t)((h[1] >> 4) & 7u);
 +        return 1;
@@ -2512,25 +2679,50 @@ index 0000000..0707fa6
 +    uint16_t crc = 0;
 +    for (size_t i = 0; i < len; ++i) {
 +        uint8_t byte;
-+        if (btif_rx_byte(&byte, 200u)) return -4;
++        if (btif_rx_byte(&byte, 200u)) {
++            btif_init();
++            stp_tx_pending = 0;
++            stp_pending_frame_length = 0;
++            return -4;
++        }
 +        crc ^= byte;
 +        for (unsigned int bit = 0; bit < 8u; ++bit)
 +            crc = (uint16_t)((crc >> 1) ^ ((crc & 1u) ? 0xA001u : 0u));
 +        if (i < capacity && payload) payload[i] = byte;
 +    }
 +    uint8_t crc_lo, crc_hi;
-+    if (btif_rx_byte(&crc_lo, 200u) || btif_rx_byte(&crc_hi, 200u)) return -5;
-+    if (crc != (uint16_t)((uint16_t)crc_hi << 8 | crc_lo)) return -6;
++    if (btif_rx_byte(&crc_lo, 200u) || btif_rx_byte(&crc_hi, 200u)) {
++        btif_init();
++        stp_tx_pending = 0;
++        stp_pending_frame_length = 0;
++        return -5;
++    }
++    if (crc != (uint16_t)((uint16_t)crc_hi << 8 | crc_lo)) {
++        btif_init();
++        stp_tx_pending = 0;
++        stp_pending_frame_length = 0;
++        return -6;
++    }
 +
 +    uint8_t seq = (uint8_t)((h[0] >> 3) & 7u);
 +    if (seq != stp_rx_seq) {
++        /* ACK the last accepted sequence so a duplicate can be retransmitted. */
++        uint8_t ack[4] = { (uint8_t)(0x80u | (stp_tx_seq << 3) | stp_tx_ack), 0, 0, 0 };
++        ack[3] = (uint8_t)(ack[0] + ack[1] + ack[2]);
 +        ang_log_hex("STPSEQ", ((uint32_t)stp_rx_seq << 8) | seq);
-+        return -7;
++        (void)btif_tx(ack, sizeof(ack));
++        *length = 0;
++        *task = STP_TASK_BT;
++        return 1;
 +    }
 +    /* Do not retire a transmitted frame until its peer ACK is validated with
 +     * the complete incoming frame. A non-matching ACK does not invalidate RX. */
-+    if (stp_tx_pending && (h[0] & 7u) == stp_last_tx_seq)
++    if (stp_tx_pending &&
++        (h[0] & 7u) == stp_last_tx_seq) {
 +        stp_tx_pending = 0;
++        stp_pending_frame_length = 0;
++        stp_retry_count = 0;
++    }
 +    stp_rx_seq = (uint8_t)((stp_rx_seq + 1u) & 7u);
 +    stp_tx_ack = seq;
 +    *task = (uint8_t)((h[1] >> 4) & 7u);
@@ -2540,7 +2732,7 @@ index 0000000..0707fa6
 +    h[0] = (uint8_t)(0x80u | (stp_tx_seq << 3) | stp_tx_ack);
 +    h[1] = 0;
 +    h[2] = 0;
-+    h[3] = h[0];
++    h[3] = (uint8_t)(h[0] + h[1] + h[2]);
 +    if (btif_tx(h, sizeof(h))) return -8;
 +    *length = len;
 +    if (len > capacity)
@@ -2554,8 +2746,17 @@ index 0000000..0707fa6
 +    if (stp_full_mode) {
 +        uint8_t payload[STP_MAX_PAYLOAD], task;
 +        size_t len;
++        uint64_t deadline;
++        clock_interval_to_deadline(5000u, NSEC_PER_MSEC, &deadline);
 +        for (;;) {
-+            int rc = stp_full_recv(&task, payload, sizeof(payload), &len, 5000u);
++            uint64_t now = mach_absolute_time();
++            if (now >= deadline) return -1;
++            uint64_t remaining_ns;
++            absolutetime_to_nanoseconds(deadline - now, &remaining_ns);
++            uint32_t remaining_ms = (uint32_t)(remaining_ns / NSEC_PER_MSEC);
++            if (remaining_ms == 0u) remaining_ms = 1u;
++            int rc = stp_full_recv(&task, payload, sizeof(payload), &len,
++                remaining_ms);
 +            if (rc < 0) return -20 + rc;
 +            if (rc == 1 || task != STP_TASK_WMT) continue;
 +            int bad = len < n;
@@ -2583,9 +2784,13 @@ index 0000000..0707fa6
 +    for (i = 1; i < 4; ++i)
 +        if (btif_rx_byte(&h[i], 200)) return -2;
 +    len = ((size_t)(h[1] & 0x0F) << 8) | h[2];
++    if ((h[0] & 0xC0u) != 0x80u || (h[1] >> 4) != STP_TASK_WMT ||
++        h[3] != 0u || len > STP_MAX_PAYLOAD)
++        return -2;
 +
-+    for (i = 0; i < len + 2u; ++i) {            /* payload + 2 CRC bytes */
++    for (i = 0; i < len + 2u; ++i) {            /* payload + 2 trailer bytes */
 +        if (btif_rx_byte(&b, 200)) return -3;
++        if (i >= len && b != 0u) return -3;
 +        if (i < len) {
 +            if (i < sizeof(got)) got[i] = b;
 +            /* Calibration (0x14) replies carry data, so skip their length bytes. */
@@ -2619,13 +2824,22 @@ index 0000000..0707fa6
 +
 +    if (stp_full_mode) {
 +        uint8_t task;
++        uint64_t deadline;
++        clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
 +        for (;;) {
-+            int rc = stp_full_recv(&task, payload, capacity, length, timeout_ms);
++            uint64_t now = mach_absolute_time();
++            if (now >= deadline) return -2;
++            uint64_t remaining_ns;
++            absolutetime_to_nanoseconds(deadline - now, &remaining_ns);
++            uint32_t remaining_ms = (uint32_t)(remaining_ns / NSEC_PER_MSEC);
++            if (remaining_ms == 0u) remaining_ms = 1u;
++            int rc = stp_full_recv(&task, payload, capacity, length, remaining_ms);
 +            if (rc < 0) {
 +                if (rc != -1) ang_log_hex("STPRC", (uint32_t)(-rc));
 +                return -7;
 +            }
-+            if (rc == 1 || rc == 2 || task != STP_TASK_BT) continue;
++            if (rc == 1 || task != STP_TASK_BT) continue;
++            if (rc == 2) return -8;
 +            return 0;
 +        }
 +    }
@@ -2638,22 +2852,34 @@ index 0000000..0707fa6
 +        }
 +    } while ((h[0] & 0xC0u) != 0x80u);
 +
-+    for (size_t i = 1; i < sizeof(h); ++i)
-+        if (btif_rx_byte(&h[i], 200u))
++    for (size_t i = 1; i < sizeof(h); ++i) {
++        if (btif_rx_byte(&h[i], 200u)) {
++            btif_init();
 +            return -3;
++        }
++    }
 +
 +    len = ((size_t)(h[1] & 0x0Fu) << 8) | h[2];
-+    if (!stp_header_valid(h) || len > STP_MAX_PAYLOAD || len > capacity)
++    if ((h[0] & 0xC0u) != 0x80u || (h[1] >> 4) != STP_TASK_BT ||
++        h[3] != 0u || len > STP_MAX_PAYLOAD || len > capacity) {
++        btif_init();
 +        return -4;
++    }
 +
-+    for (size_t i = 0; i < len; ++i)
-+        if (btif_rx_byte(&payload[i], 200u))
++    for (size_t i = 0; i < len; ++i) {
++        if (btif_rx_byte(&payload[i], 200u)) {
++            btif_init();
 +            return -5;
++        }
++    }
 +
-+    /* Mandatory mode uses the two zero trailer bytes. */
-+    for (size_t i = 0; i < 2; ++i)
-+        if (btif_rx_byte(&byte, 200u))
++    /* Mandatory mode uses two zero trailer bytes. */
++    for (size_t i = 0; i < 2; ++i) {
++        if (btif_rx_byte(&byte, 200u) || byte != 0u) {
++            btif_init();
 +            return -6;
++        }
++    }
 +
 +    *length = len;
 +    return 0;
@@ -2741,6 +2967,8 @@ index 0000000..0707fa6
 +    stp_rx_seq = 0;
 +    stp_last_tx_seq = 7u;
 +    stp_tx_pending = 0;
++    stp_pending_frame_length = 0;
++    stp_retry_count = 0;
 +    ang_log_hex("BLSR", rd(BTIF_LSR));
 +
 +    if ((rc = wmt_cmd(cfg, sizeof(cfg), evt_ok, sizeof(evt_ok)))) {
@@ -2796,6 +3024,8 @@ index 0000000..0707fa6
 +    stp_rx_seq = 0;
 +    stp_last_tx_seq = 7u;
 +    stp_tx_pending = 0;
++    stp_pending_frame_length = 0;
++    stp_retry_count = 0;
 +    ang_delay_ms(10u);
 +    if ((rc = wmt_cmd(query_stp_cmd, sizeof(query_stp_cmd),
 +                      query_stp_full, sizeof(query_stp_full)))) {
@@ -2831,8 +3061,19 @@ index 0000000..0707fa6
 +int
 +angelican_bluetooth_firmware_init(void)
 +{
-+	return angelican_wmt_load_mcu_patch(soc1_0_patch_mcu_1_1_hdr_bin,
++	int error = angelican_wmt_load_mcu_patch(soc1_0_patch_mcu_1_1_hdr_bin,
 +	    soc1_0_patch_mcu_1_1_hdr_size);
++	if (error != 0) {
++		stp_full_mode = 0;
++		stp_tx_seq = 0;
++		stp_tx_ack = 7u;
++		stp_rx_seq = 0;
++		stp_last_tx_seq = 7u;
++		stp_tx_pending = 0;
++		stp_pending_frame_length = 0;
++		stp_retry_count = 0;
++	}
++	return error;
 +}
 +
 +#endif /* ARM64_BOARD_CONFIG_ANGELICAN */
